@@ -227,7 +227,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             bool isIndexed = resourceManager.IsArrayOfTexturesOrImages(texOp.Binding, isImage: false);
 
             int coordsCount = texOp.Type.Dimensions;
-            int coordsIndex = isBindless || isIndexed ? 1 : 0;
+            // Pocket Dock: a texture array with a separate sampler array (BindlessElimination GenerateBindlessAccess: TurnIntoArray with a sampler binding) has the
+            // sampler index as source 1, so the coordinates start at 2. Without this the bias went into the sampler index (an index far past the sampler array: Cyberpunk 2077's
+            // tiled light shader c746b86a7c430b3c hung the GPU) and each coordinate took the next one's bias
+            int coordsIndex = (isBindless || isIndexed ? 1 : 0) + (texOp.SamplerBinding >= 0 ? 1 : 0);
 
             int normCoordsCount = (texOp.Type & SamplerType.Mask) == SamplerType.TextureCube ? 2 : coordsCount;
 

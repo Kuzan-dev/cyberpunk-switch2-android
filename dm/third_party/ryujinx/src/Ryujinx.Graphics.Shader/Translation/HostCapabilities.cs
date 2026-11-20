@@ -3,6 +3,7 @@ namespace Ryujinx.Graphics.Shader.Translation
     class HostCapabilities
     {
         public readonly bool MetalImageAtomics;
+        public readonly bool BindlessImageAtomics;   // Pocket Dock: IGpuAccessor.QueryBindlessImageAtomics
         public readonly bool ReducedPrecision;
         public readonly bool SupportsFragmentShaderInterlock;
         public readonly bool SupportsFragmentShaderOrderingIntel;
@@ -25,9 +26,11 @@ namespace Ryujinx.Graphics.Shader.Translation
             bool supportsShaderNonUniformIndexing,
             bool supportsTextureShadowLod,
             bool supportsViewportMask,
-            bool metalImageAtomics)
+            bool metalImageAtomics,
+            bool bindlessImageAtomics = false)
         {
             MetalImageAtomics = metalImageAtomics;
+            BindlessImageAtomics = bindlessImageAtomics;
             ReducedPrecision = reducedPrecision;
             SupportsFragmentShaderInterlock = supportsFragmentShaderInterlock;
             SupportsFragmentShaderOrderingIntel = supportsFragmentShaderOrderingIntel;

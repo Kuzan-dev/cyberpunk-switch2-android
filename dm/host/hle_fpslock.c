@@ -865,6 +865,13 @@ void dm_ctl_peek(uint64_t a, int n) {
         LOG("DM_CTL: peek %#llx: %g %g %g %g (%08x %08x %08x %08x)", (unsigned long long)(a + 4 * (uint64_t)i), f[0], f[1], f[2], f[3], w[0], w[1], w[2], w[3]);
     }
 }
+// "poke <guest address> <hex word>[ <hex word>...]" (Pocket Dock diagnostic): writes 32-bit words to guest memory (the address must be readable), then logs them back
+void dm_ctl_poke(uint64_t a, const uint32_t *w, int n) {
+    uint32_t t; if (!rd(a, &t, 4)) { LOG("DM_CTL: poke %#llx: not readable", (unsigned long long)a); return; }
+    uint32_t *p = (uint32_t *)(uintptr_t)a; dm_guest_write_prepare(p, 4 * (size_t)n);
+    for (int i = 0; i < n; i++) p[i] = w[i];
+    LOG("DM_CTL: poke %#llx: %d words written", (unsigned long long)a, n); dm_ctl_peek(a, n);
+}
 // "memdump <guest address> <bytes> <path>": guest memory to a file, read safely (stops at the first unreadable page)
 void dm_ctl_memdump(uint64_t a, uint64_t n, const char *path) {
     FILE *f = fopen(path, "wb"); if (!f) { LOG("[RED] DM_CTL: memdump: cannot open %s", path); return; }

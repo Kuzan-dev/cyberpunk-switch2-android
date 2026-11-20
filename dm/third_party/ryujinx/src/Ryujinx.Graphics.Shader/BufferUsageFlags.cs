@@ -17,5 +17,8 @@ namespace Ryujinx.Graphics.Shader
 
         // nxnative: a storage buffer whose accesses are bounded by the host's length table (TranslationFlags.MetalStorageBounds)
         Bounded = 1 << 1,
+
+        // Pocket Dock: a pushed address (c[24..31]) read at negative offsets: the shader's base is GlobalToStorage.PushBackMargin bytes before it (DMSH_VK_BF_BACK256)
+        BackMargin = 1 << 2,
     }
 }

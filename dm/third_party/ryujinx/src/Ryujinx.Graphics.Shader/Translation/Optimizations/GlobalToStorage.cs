@@ -11,6 +11,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
     {
         private const int DriverReservedCb = 0;
         private const int PushCb = 24;   // NVN2 push constants (dm/gfx/nvn/dmsh_abi.h DMSH_PUSH_BANK)
+        private const int PushBackMargin = 256;
+        [ThreadStatic] private static HashSet<(int, int)> _backMargin;   // Pocket Dock: this translation's pushed addresses read at negative offsets (RunPass)
+        private static bool IsBack(int slot, int offset) => slot >= PushCb && slot < PushCb + 8 && _backMargin != null && _backMargin.Contains((slot, offset));   // Pocket Dock: bytes before a pushed storage buffer address that the base reaches (DMSH_VK_BF_BACK256)
 
         // A constant buffer that holds buffer addresses: the driver's (c0: storage and uniform entries) and NVN2's push constants (c24: the buffer entries a game pushes)
         // nxnative: c[24] is an address bank only for a host that binds a storage buffer from an address it reads there (IGpuAccessor.QueryHostStorageHandles)
@@ -24,6 +27,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
         private class GtsContext
         {
+            // Pocket Dock: the pushed addresses (c[24..31] slot, word offset) some access reads at a negative constant offset: only those get PushBackMargin
+            public HashSet<(int, int)> BackMargin => _backMargin;
             private readonly struct Entry
             {
                 public readonly int FunctionId;
@@ -243,7 +248,26 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             TargetLanguage targetLanguage,
             bool ampere)
         {
+            _backMargin = new HashSet<(int, int)>();
             GtsContext gtsContext = new(hfm, ampere, gpuAccessor.QueryHostStorageHandles());
+
+            // Pocket Dock: which pushed addresses are read at negative constant offsets (Cyberpunk 2077's tiled lighting reads its tile list 80 bytes before the address).
+            // Only those are based PushBackMargin bytes before: a base before an address that starts its pool lies outside placed memory, and the host's binding failed
+            // (Cyberpunk's texture handle table, pushed at a pool's first byte: every material read handle 0 and the G-buffer had no albedo)
+            foreach (BasicBlock block in blocks)
+            {
+                for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
+                {
+                    if (node.Value is Operation op && IsGlobalMemory(op.StorageKind) && op.SourcesCount > 0)
+                    {
+                        SearchResult r = FindUniqueBaseAddressCb(gtsContext, block, op.GetSource(0), needsOffset: true);
+                        if (r.Found && r.SbCbSlot >= PushCb && r.SbCbSlot < PushCb + 8 && r.ConstOffset < 0)
+                        {
+                            gtsContext.BackMargin.Add((r.SbCbSlot, r.SbCbOffset));
+                        }
+                    }
+                }
+            }
 
             foreach (BasicBlock block in blocks)
             {
@@ -358,7 +382,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                     int alignment = gpuAccessor.QueryHostStorageBufferOffsetAlignment();
 
-                    Operation maskOp = new(Instruction.BitwiseAnd, baseAddressMasked, baseAddress, Const(-alignment));
+                    // Pocket Dock: a pushed buffer address (c[24..31], Android) is read at negative offsets too (Cyberpunk 2077's tiled lighting reads its tile list's handles
+                    // 80 bytes before it): the base is PushBackMargin bytes before the address, and the host binds the buffer from there (DMSH_VK_BF_BACK256)
+                    bool back = result.SbCbSlot >= PushCb && result.SbCbSlot < PushCb + 8 && !gtsContext.HostAddressBanks && gtsContext.BackMargin.Contains((result.SbCbSlot, result.SbCbOffset));
+                    Operand baseForMask = baseAddress;
+                    if (back)
+                    {
+                        baseForMask = Local();
+                        node.List.AddBefore(node, new Operation(Instruction.Subtract, baseForMask, baseAddress, Const(PushBackMargin)));
+                    }
+                    Operation maskOp = new(Instruction.BitwiseAnd, baseAddressMasked, baseForMask, Const(-alignment));
                     Operation subOp = new(Instruction.Subtract, hostOffset, globalAddress, baseAddressMasked);
 
                     node.List.AddBefore(node, maskOp);
@@ -531,6 +564,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             {
                 return null;
             }
+            if (IsBack(result.SbCbSlot, result.SbCbOffset)) resourceManager.SetStorageBufferBackMargin(result.SbCbSlot, result.SbCbOffset);   // (Pocket Dock)
 
             Operand wordOffset = Local();
 
@@ -887,7 +921,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 int alignment = gpuAccessor.QueryHostStorageBufferOffsetAlignment();
 
-                Operand baseAddressMasked = context.BitwiseAnd(baseAddrLow, Const(-alignment));
+                bool backMargin = IsBack(sbCbSlot, sbCbOffset) && !gpuAccessor.QueryHostStorageHandles();   // (Pocket Dock: see PushBackMargin)
+                Operand baseAddressMasked = context.BitwiseAnd(backMargin ? context.ISubtract(baseAddrLow, Const(PushBackMargin)) : baseAddrLow, Const(-alignment));
                 Operand hostOffset = context.ISubtract(globalAddressLow, baseAddressMasked);
 
                 if (!TryGenerateStorageOp(
@@ -1288,6 +1323,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             {
                 return false;
             }
+            if (IsBack(result.SbCbSlot, result.SbCbOffset)) resourceManager.SetStorageBufferBackMargin(result.SbCbSlot, result.SbCbOffset);   // (Pocket Dock)
 
             Operand wordOffset = context.ShiftRightU32(offset, Const(2));
 
@@ -1525,6 +1561,23 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 IsAddressCb(gtsContext, base1.GetCbufSlot()) && !IsAddressCb(gtsContext, base2.GetCbufSlot()))
             {
                 return GetBaseAddressCbWithOffset(base1, src2, constOffset, handle1);
+            }
+
+            // Pocket Dock (Android, no host address banks): the same pattern, a pushed buffer address (c[24..31]) plus an offset the shader keeps in c1. The c1 word was taken
+            // for the base and the buffer got no slot (NOSLOT: bound to nothing, read as zeros): Cyberpunk 2077's light tile classifier read 0 for its indirect argument buffers'
+            // image IDs, so the tiled deferred lighting (sun, local lights) never ran. The Android host reads a storage buffer's address from the push banks (KIND_SBUF_UBO,
+            // reg 21..28: vka_bind.c ubo_word), so the pushed word is the base
+            if (!gtsContext.HostAddressBanks && base1.Type == OperandType.ConstantBuffer && base2.Type == OperandType.ConstantBuffer && !handle1 && !handle2)
+            {
+                bool push1 = base1.GetCbufSlot() >= PushCb && base1.GetCbufSlot() < PushCb + 8, push2 = base2.GetCbufSlot() >= PushCb && base2.GetCbufSlot() < PushCb + 8;
+                if (push1 && !push2 && base2.GetCbufSlot() != DriverReservedCb)
+                {
+                    return GetBaseAddressCbWithOffset(base1, src2, constOffset, handle1);
+                }
+                if (push2 && !push1 && base1.GetCbufSlot() != DriverReservedCb)
+                {
+                    return GetBaseAddressCbWithOffset(base2, src1, constOffset, handle2);
+                }
             }
 
             if (base1.Type != OperandType.ConstantBuffer ||

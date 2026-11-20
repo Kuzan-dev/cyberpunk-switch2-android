@@ -366,6 +366,8 @@ MAP = str(GAME.table('shader_map.tsv')); pc_of, loc = {}, {}
 for ln in open(MAP):
     c = ln.rstrip('\n').split('\t')
     if len(c) > 4 and c[0].endswith('.bin'): pc_of.setdefault(c[3], c[4]); loc.setdefault(c[3], (c[0], int(c[1])))
+for _k, _v in GAME.rows:   # (Pocket Dock) the profile's shader_xlate_reduced: 0 = every FP32 add / mul NoContraction, as the guest GPU ran them unfused (Cyberpunk 2077's lighting burnt white when Turnip fused them)
+    if _k == 'shader_xlate_reduced' and _v: os.environ.setdefault('XLATE_REDUCED', _v[0])
 PAIRS = NS['load_pairs'](GAME, dm_dir)
 _dw = GAME.table('dual_want.tsv')   # pixel shaders a pipeline blends with output 1 as the second source (dmsh_build.py DUAL_WANT, from the Mac host's DM_NVN_DUAL_WANT)
 DUAL_WANT = {l.split()[0] for l in open(_dw) if l.strip() and not l.lstrip().startswith('#')} if _dw.exists() else set()
@@ -396,7 +398,7 @@ for _p in [p for p in MESH_PRIM if VS_OF.get(p)]:
 KIND = {abi.KIND_CBUF: 'CBUF', abi.KIND_C1: 'C1', abi.KIND_DRVCB: 'DRVCB', abi.KIND_SUPPORT: 'SUPPORT', abi.KIND_SBUF: 'SBUF', abi.KIND_SBUF_UBO: 'SBUF_UBO', abi.KIND_UBO_PTR: 'UBO_PTR',
         abi.KIND_TEX: 'TEX', abi.KIND_TBUF: 'TBUF', abi.KIND_IMG: 'IMG', abi.KIND_SAMP: 'SAMP', abi.KIND_SAMP_TEX: 'SAMP_TEX', abi.KIND_SAMP_ID: 'SAMP_ID', abi.KIND_TEX_UBO: 'TEX_UBO',
         abi.KIND_SAMP_UBO: 'SAMP_UBO', abi.KIND_TEX_C2A: 'TEX_C2A', abi.KIND_SAMP_C2A: 'SAMP_C2A', abi.KIND_TEX_POOL: 'TEX_POOL', abi.KIND_SAMP_POOL: 'SAMP_POOL',
-        abi.KIND_GMEM_MAP: 'GMEM_MAP', abi.KIND_GMEM_LOG: 'GMEM_LOG', abi.KIND_SHARED_SPILL: 'SHARED_SPILL', abi.KIND_IMG_UBO: 'IMG_UBO', abi.KIND_UNKNOWN: 'UNKNOWN'}
+        abi.KIND_GMEM_MAP: 'GMEM_MAP', abi.KIND_GMEM_LOG: 'GMEM_LOG', abi.KIND_SHARED_SPILL: 'SHARED_SPILL', abi.KIND_IMG_UBO: 'IMG_UBO', abi.KIND_IMG_POOL: 'IMG_POOL', abi.KIND_IMGBUF_POOL: 'IMGBUF_POOL', abi.KIND_UNKNOWN: 'UNKNOWN'}
 KIND_NUM = {k: VK['KIND_' + v] for k, v in KIND.items()}
 SLOT_KINDS = {abi.KIND_CBUF, abi.KIND_SAMP, abi.KIND_SAMP_TEX, abi.KIND_TEX, abi.KIND_IMG, abi.KIND_TBUF, abi.KIND_SBUF, abi.KIND_UBO_PTR, abi.KIND_SBUF_UBO, abi.KIND_TEX_UBO, abi.KIND_SAMP_UBO, abi.KIND_SAMP_ID,
               abi.KIND_IMG_UBO}
@@ -436,6 +438,10 @@ def classify(stage, r, res, m):
         else: e.update(kind=abi.KIND_C1 if n == 1 else abi.KIND_DRVCB, reg=n)
     elif desc == spv.VK_STORAGE_BUFFER and re.fullmatch(r'[a-z]+_s(\d+)', nm):
         e.update(kind=abi.KIND_SBUF, index=int(re.fullmatch(r'[a-z]+_s(\d+)', nm).group(1)))
+    elif desc == spv.VK_STORAGE_TEXEL and re.search(POOL_SUFFIX + r'_\w*$|' + POOL_SUFFIX + '$', nm) and r['count'] >= 33:
+        e['kind'] = abi.KIND_IMGBUF_POOL   # Pocket Dock: an image buffer handle traced to no slot indexes the image-buffer table
+    elif desc == spv.VK_STORAGE_IMAGE and re.search(POOL_SUFFIX + r'_\w*$|' + POOL_SUFFIX + '$', nm) and r['count'] >= 33:
+        e['kind'] = abi.KIND_IMG_POOL   # Pocket Dock: an image handle traced to no slot indexes the storage-image table (Program.cs QueryImageArrayLengthFromPool)
     elif texlike and nm.endswith(POOL_SUFFIX) and r['count'] >= 33:
         e.update(kind=abi.KIND_SAMP_POOL if desc == spv.VK_SAMPLER else abi.KIND_TEX_POOL)
         if desc not in (spv.VK_SAMPLER, spv.VK_SAMPLED_IMAGE): e['kind'] = abi.KIND_UNKNOWN   # a pool of combined or storage images: not in the ABI
@@ -483,7 +489,9 @@ def storage_slots(stage, binds, res):
             continue
         if stage == 'cs' and off is not None and abi.C0_CS_UBO <= off < abi.C0_CS_UBO + abi.C0_ROW * abi.C0_CS_UBO_SLOTS and (off - abi.C0_CS_UBO) % abi.C0_ROW == 0:
             e.update(kind=abi.KIND_UBO_PTR, reg=(off - abi.C0_CS_UBO) // abi.C0_ROW)
-        elif b and b['cb_slot'] >= 3: e.update(kind=abi.KIND_SBUF_UBO, reg=b['cb_slot'] - 3, off=b['cb_offset'] * 4)
+        elif b and b['cb_slot'] >= 3:
+            e.update(kind=abi.KIND_SBUF_UBO, reg=b['cb_slot'] - 3, off=b['cb_offset'] * 4)
+            if 24 <= b['cb_slot'] < 32 and b['flags'] & 4: e['flags'] |= VK['BF_BACK256']   # (Pocket Dock: the translator's base is 256 bytes before a pushed address read at negative offsets: BufferUsageFlags.BackMargin)
         else: e['reg'] = (off - base) // abi.C0_ROW if off is not None and base is not None and 0 <= off - base < abi.C0_ROW * abi.C0_SSBO_SLOTS and (off - base) % abi.C0_ROW == 0 else None
         if b and b['flags'] & 1: e['flags'] |= VK['BF_RW']
 
@@ -502,7 +510,11 @@ def place(stage, binds, m):
     """Set and binding of each record in the Vulkan ABI, written into the module"""
     base = BIND_RANGE[stage] * VK['STAGE_BINDINGS']; n = 0
     for e in sorted(binds, key=lambda e: e['tbind']):
-        if e['kind'] in (abi.KIND_TEX_POOL, abi.KIND_SAMP_POOL):
+        if e['kind'] == abi.KIND_IMG_POOL:
+            e['set'], e['binding'], e['count'] = VK['SET_POOL'], VK['POOL_IMG_BINDING'], VK['POOL_IMG_COUNT']
+        elif e['kind'] == abi.KIND_IMGBUF_POOL:
+            e['set'], e['binding'], e['count'] = VK['SET_POOL'], VK['POOL_IMGBUF_BINDING'], VK['POOL_IMG_COUNT']
+        elif e['kind'] in (abi.KIND_TEX_POOL, abi.KIND_SAMP_POOL):
             e['set'] = VK['SET_POOL']
             e['binding'] = VK['POOL_TEX_BINDING'] if e['kind'] == abi.KIND_TEX_POOL else VK['POOL_SAMP_BINDING']
             e['count'] = VK['POOL_TEX_COUNT'] if e['kind'] == abi.KIND_TEX_POOL else VK['POOL_SAMP_COUNT']
@@ -511,8 +523,8 @@ def place(stage, binds, m):
             e['set'], e['binding'] = VK['SET_DRAW'], base + n; n += 1
         m.set_binding(e['id'], e['set'], e['binding'])
         if e['kind'] in SLOT_KINDS and e.get('reg') is None: e['flags'] |= VK['BF_NOSLOT']
-        if e['kind'] in (abi.KIND_IMG, abi.KIND_IMG_UBO) and m_atomic(m, e['id']): e['flags'] |= VK['BF_ATOMIC']
-        if e['kind'] in (abi.KIND_IMG, abi.KIND_IMG_UBO) and m_writes(m, e['id']): e['flags'] |= VK['BF_RW']
+        if e['kind'] in (abi.KIND_IMG, abi.KIND_IMG_UBO, abi.KIND_IMG_POOL, abi.KIND_IMGBUF_POOL) and m_atomic(m, e['id']): e['flags'] |= VK['BF_ATOMIC']
+        if e['kind'] in (abi.KIND_IMG, abi.KIND_IMG_UBO, abi.KIND_IMG_POOL, abi.KIND_IMGBUF_POOL) and m_writes(m, e['id']): e['flags'] |= VK['BF_RW']
 
 
 def m_atomic(m, vid):   # an image texel pointer on this image: its atomics

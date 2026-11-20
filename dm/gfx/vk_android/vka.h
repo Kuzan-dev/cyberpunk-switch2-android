@@ -92,6 +92,7 @@ typedef struct {
     int imageless;   // imagelessFramebuffer (Vulkan 1.2): classic render passes need it (DM_VK_CLASSIC_RP)
     int minmax;      // samplerFilterMinmax (Vulkan 1.2): NVN's min / max sampler reduction (vka_tex.c sampler_of)
     int draw_count;                                 // drawIndirectCount (Vulkan 1.2): an indirect-count multi-draw's count read by the GPU (vka_draw.c vka_mdi_gpu)
+    int v2d3d;   // Pocket Dock: VK_EXT_image_2d_view_of_3d on (vka_dev.c)
     int push_desc, vin_dyn, null_desc, idx8, divisor, logic_op, dual_src, geom, tess, depth_clamp, fill_lines, depth_bias_clamp, multi_vp, a2c;
     int vstores, fstores;   // vertexPipelineStoresAndAtomics, fragmentStoresAndAtomics: texture-use feedback of the pool (vka_tex.c "Texture pool reads") writes from those stages
     // NVN2 task and mesh programs (VK_EXT_mesh_shader: mesh = meshShader, task = taskShader too; DM_VK_MESH=0 leaves it off): their shaders are refused without it (vka_shader.c refusal)
@@ -261,6 +262,7 @@ void vka_imem_free(vka_imem *m);   // after vkDestroyImage, once the GPU is done
 void vka_imem_stats(char *b, size_t n);
 uint64_t vka_imem_allocations(void);   // VkDeviceMemory objects the images hold (blocks + dedicated)
 typedef struct vka_img {
+    uint8_t v2d;   // Pocket Dock: a 3D image made with VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT (a 2D view of its slice 0 for a shader that samples it as 2D: view_of)
     uint64_t serial; const uint8_t *mem; nvn_texdesc d; nvn_texlayout L;
     VkImage img; vka_imem m; vka_fmt f; VkImageUsageFlags usage; VkImageAspectFlags aspect;
     uint32_t w, h, depth, layers, levels, samples; uint64_t bytes;
@@ -270,6 +272,7 @@ typedef struct vka_img {
     uint64_t last_frame;
     uint64_t pool_frame;     // the last prune that found a live texture pool slot naming it (vka_tex_prune_locked): shaders may read it through the pool, so it is in use
     uint64_t last_fence;
+    uint32_t ds_drawn;       // Pocket Dock: times a pass opened with it as its depth / stencil attachment (vka_tex_feedback; the depth shadows copy from it only after one)
     int no_storage;          // remaking it with storage use was refused (img_storage_upgrade): not tried again
     int holds;               // references taken from outside the recording thread (vka_tex_acquire / vka_tex_ref: the present, frame generation, capture), which read img unlocked: the image is not remade while held (img_storage_upgrade)
     // Content from guest storage (vka_tex.c storage_mode): track = re-uploaded when the CPU writes its pages (write-protected after each upload, nvn_dirty.c),
@@ -346,6 +349,13 @@ void vka_tex_writeback(VkCommandBuffer cb);   // mtl_sub_commit, after the last 
 // is never written (docs/reference/rendering.md "Texture pool reads report nothing on Qualcomm's driver")
 #define VKA_POOL_FB_SET 2
 #define VKA_POOL_FB_BINDING 0
+#define VKA_IMG_SET 3      // Pocket Dock: the storage-image table's own set (vka_tex.c g_img_own)
+#define VKA_IMG_BINDING 0
+#define VKA_IBUF_SET 4     // Pocket Dock: the image buffers' table in a set of its own (Qualcomm hung with it beside the storage images)
+VkDescriptorSetLayout vka_ibuf_layout(void);   // VK_NULL_HANDLE: none (binding 1 of set 3, or no table)
+VkDescriptorSet vka_ibuf_set(void);
+VkDescriptorSetLayout vka_img_layout(void);   // VK_NULL_HANDLE: the images stay binding 2 of set 1
+VkDescriptorSet vka_img_set(void);
 VkDescriptorSetLayout vka_pfb_layout(void);   // the bitmap's set layout (set VKA_POOL_FB_SET of every pipeline layout), VK_NULL_HANDLE when pool reads are not reported
 VkDescriptorSet vka_pfb_set(void);            // the bitmap's set, bound with the pool's set (vka_draw.c sets_push)
 unsigned vka_tex_pfb_flags(void);              // 0: off; else the VKA_PFB_* flags of vka_spv_pool_fb for every module made (vka_shader.c's vkCreateShaderModule hook)
@@ -402,6 +412,7 @@ int vka_tex_id_target(int id);                      // the NVN target texture ID
 int vka_tex_id_buffer(int id, uint64_t *addr, uint32_t *elems, int *format);   // a buffer texture: its storage's guest address, elements and NVN format; 0 = not one
 int vka_tex_id_is_buffer(int id);                   // texture ID id was registered as a buffer texture (no lock)
 // ---------- Buffer textures (vka_tbuf.c) ----------
+VkBufferView vka_tbuf_view_float(int id);   // (Pocket Dock) the same memory with a 32-bit integer format's float twin (the image buffers' float table)
 VkBufferView vka_tbuf_view(int id, int storage);     // a texel buffer view over buffer texture id's guest memory; VK_NULL_HANDLE = none (logged)
 int vka_tbuf_pending(int id, uint8_t dim);           // buffer texture id read as an image of shape dim needs its copy refreshed (outside a render pass: vka_tbuf_refresh)
 void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb);   // copies buffer texture id's guest memory into its image (outside a render pass)
@@ -444,6 +455,7 @@ typedef struct vka_shader {
     struct vka_memu_sh *memu_d;         // a task / mesh shader drawn through compute: its layout and compute / vertex forms (vka_memu.c), made at its first draw
     uint8_t memu;                       // such a form itself: 1 a task / mesh shader as compute (the arena, records and push constant in its layout), 2 a generated vertex shader (the arena)
     uint64_t chash;                     // its library entry's hash (vka_shlib_entry_hash), for the pipeline cache's stamp (vka_pso.c); 0 = not in the library
+    uint32_t io_in, io_out; int io_done;   // Pocket Dock: user input / output locations (< 32) of its base module (vka_shader_io), for the vertex → pixel varying match
 } vka_shader;
 // An instanced variant's key (vka_draw.c's instanced runs): its base shader's key XOR this. It is no key of the shader library, and the variant depends on the uniform
 // binding it was made for, which a pipeline key does not record: the prewarm list records the base key and the binding instead (pwrec.inst)
@@ -469,6 +481,7 @@ int vka_shader_memu_key(uint64_t key);      // key is no library entry but a tas
 uint32_t *vka_shader_memu_words(vka_shader *s, size_t *nb, char *err, size_t errn);   // a task / mesh shader's words for its compute form (vka_memu.c), malloc'd
 vka_shader *vka_shader_by_key(uint64_t key);   // the game library's shader of key (the library loaded first if needed); NULL = not there or refused
 VkShaderModule vka_shader_module(vka_shader *s, int variant);
+void vka_shader_io(vka_shader *s, uint32_t *in, uint32_t *out);   // Pocket Dock: its base module's user input / output locations
 vka_shader *vka_shader_remap(vka_shader *s, uint64_t map);   // a pixel shader with its inputs moved / made constant for another mesh module (vka_spv_input_remap), NULL = refused
 void vka_shader_pfb_hook(void);               // vka_dev.c, once the device's functions are loaded: modules made from then on report their pool reads (vka_tex_pfb_flags)
 VkShaderModule vka_shader_pfb_pick(VkShaderModule m, int a2c, int alpha_func);   // a pixel module given early tests, or its twin without them for a pipeline that needs late ones

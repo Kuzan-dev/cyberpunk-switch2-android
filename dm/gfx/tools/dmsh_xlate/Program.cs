@@ -82,6 +82,7 @@ static class SwshXlate
         public int[] QueryMeshShaderLayout() => _job["mesh"] is JsonArray m ? m.Select(v => (int)v).ToArray() : null;
         public int QueryMeshShaderTopology() => _job["mesh_topology"] is JsonNode mt ? (int)mt : 3;
         public int QueryMeshShaderGlDepthSpecId() => _job["gl_depth_spec"] is JsonNode n ? (int)n : -1;
+        public bool QueryBindlessImageAtomics() => _job["ssbo_align"] != null;   // Pocket Dock: the Android (Vulkan) build, whose jobs name the storage alignment; Metal needs every image atomic resolved
         public int QueryAmpereStageBank() => _job["stage_bank"] is JsonNode b ? (int)b : -1;   // an NVN2 graphics stage's own bank, its push block 1 + stage index (dmsh_build.py job_for)
         public int[] QueryAmpereStageMemory() => _job["stage_memory"] is JsonArray l ? l.Select(v => (int)v).ToArray() : null;   // a task or mesh shader (dmsh_meshstage.py)
         // Apple jobs (no "ssbo_align"): the Metal host binds storage buffers from bindless constant buffer handles and pushed addresses (NVN_RB_SBUFU / SBUFQ); Android's does not
@@ -103,6 +104,8 @@ static class SwshXlate
         // Other buffers (the game's own uniform buffers, read through the handles' byte offsets as well) keep 32
         public int QueryTextureArrayLengthFromBuffer(int slot) => slot == 2 ? C2HandleWords : 32;
         public int QueryTextureArrayLengthFromPool() => 1 << 20;
+        // Pocket Dock: the Android build binds a storage-image table by image ID (set 1 binding 2): Cyberpunk 2077 writes its frame through image handles read from memory
+        public int QueryImageArrayLengthFromPool() => _job["ssbo_align"] != null ? 1 << 16 : 0;
 
         string Get(string table, int slot) => _job[table] is JsonObject t && t[slot.ToString()] is JsonNode n ? (n is JsonObject o ? (string)o["type"] : (string)n) : null;
         // A handle's texture or image slot, numbered as dmsh_build.py decode_tex numbers the reflection's (so an answer table row names the slot the reflection shows): the handle ORs two

@@ -33,7 +33,7 @@ vec3 HCR(vec2 uv) {
         float wy = j == 0 ? w0.y : j == 1 ? w1.y : j == 2 ? w2.y : w3.y; vec3 row = vec3(0.0);
         for (int i = 0; i < 4; i++) {
             float wx = i == 0 ? w0.x : i == 1 ? w1.x : i == 2 ? w2.x : w3.x;
-            vec3 c = texelFetch(PrevHistoryOutput, clamp(b + ivec2(i - 1, j - 1), ivec2(0), hs), 0).xyz; row += c * wx;
+            vec3 c = texelFetch(PrevHistoryOutput, clamp(b + ivec2(i - 1, j - 1), ivec2(0), hs), 0).xyz; if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0); row += c * wx;
             if ((i == 1 || i == 2) && (j == 1 || j == 2)) { mn = min(mn, c); mx = max(mx, c); }
         }
         acc += row * wy;
@@ -63,6 +63,7 @@ void main()
     float alphamask = (alphab - history_value) * 0.001f;
     history_value *= 2.0;
     vec4 History = textureLod(PrevHistoryOutput, PrevUV, 0.0);
+    if (any(isnan(History)) || any(isinf(History))) History = vec4(0.0);   // (Pocket Dock: a poisoned history texel counts as empty)
     vec3 HistoryColor = History.xyz;
     float motion_viewport_len = length(Motion * params.outputSize);
     // Motion ramp, 0 below mlo, 1 above mlo + 1 / mrcp (units of motion_viewport_len, about 2x the output-pixel motion); mrcp 0 = off (upstream behaviour)
@@ -126,6 +127,8 @@ void main()
     float alphasum = max(EPSILON, basealpha + Upsampledcw.w);
     float alpha = clamp(Upsampledcw.w / alphasum + params.reset, 0.0, 1.0);
     Upsampledcw.xyz = mix(HistoryColor, Upsampledcw.xyz, alpha);
+    if (any(isnan(Upsampledcw.xyz)) || any(isinf(Upsampledcw.xyz))) Upsampledcw.xyz = vec3(0.0);   // (Pocket Dock: never write a NaN into the history)
+    if (isnan(Wfactor) || isinf(Wfactor)) Wfactor = 0.0;
     imageStore(HistoryOutput, gid, vec4(Upsampledcw.xyz, Wfactor));
     float x_z = Upsampledcw.x - Upsampledcw.z;
     imageStore(SceneColorOutput, gid, vec4(clamp(vec3(x_z + Upsampledcw.y, Upsampledcw.x + Upsampledcw.z, x_z - Upsampledcw.y), 0.0, 1.0), 0.0));

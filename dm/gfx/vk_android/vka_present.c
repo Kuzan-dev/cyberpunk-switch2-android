@@ -623,8 +623,10 @@ static void ovl_draw(VkCommandBuffer cb, unsigned k, uint32_t idx) {
     if (!g_ovl.img) return;
     int ew = (int)(rot_quarter(g_pre) ? g_ext.height : g_ext.width), eh = (int)(rot_quarter(g_pre) ? g_ext.width : g_ext.height);   // the display, as the user sees it
     vko_draw d[OVL_SLOTS]; int nd = 0, x0 = INT32_MAX, y0 = INT32_MAX, x1 = 0, y1 = 0;
+    // (Pocket Dock) DM_VK_OVL_LEFT=1 (live): the frame rate block goes to the top left, where the build tag was (that one is hidden), so the game's clock at the top right shows
+    const char *ol = getenv("DM_VK_OVL_LEFT"); int left = ol && *ol == '1';
     for (int s = 0; s < OVL_SLOTS; s++)
-        if (vko_place((int)g_pre, (int)g_ext.width, (int)g_ext.height, ew, eh, g_ocorner[s], g_ovl.w_[s], g_ovl.h_[s], (int)g_ovl.w, (int)g_ovl.h, g_ovl.y[s], &d[nd])) {
+        if (!(left && s == 0) && vko_place((int)g_pre, (int)g_ext.width, (int)g_ext.height, ew, eh, left ? VKO_TOP_LEFT : g_ocorner[s], g_ovl.w_[s], g_ovl.h_[s], (int)g_ovl.w, (int)g_ovl.h, g_ovl.y[s], &d[nd])) {
             if (d[nd].x < x0) x0 = d[nd].x;
             if (d[nd].y < y0) y0 = d[nd].y;
             if (d[nd].x + d[nd].w > x1) x1 = d[nd].x + d[nd].w;
@@ -822,6 +824,7 @@ static void refresh_poll(void) {
     }
     if (g_refresh_n > 300) g_refresh_n = 0;   // settled
 }
+_Atomic uint64_t vka_present_pick;   // (DM_VK_PRESENT_KEY: set by vka_draw.c)
 static VkFormat present_fmt(const pq_item *it, const vka_img *im) {
     if (!im) return VK_FORMAT_UNDEFINED;
     VkFormat own = raw_unorm_twin(im->f.vk); vka_fmt wf;
@@ -832,11 +835,21 @@ static VkFormat present_fmt(const pq_item *it, const vka_img *im) {
                                       (unsigned long long)it->t.serial, it->t.d.format, wf.vk, im->f.vk);
     return w;
 }
+uint64_t vka_frame(void);
 static int present_one(const pq_item *it) {
     if (!g_surf || vka_hung()) return 0;
     { static int rw = -1; int w = rot_wanted(); if (rw >= 0 && w != rw) { VLOG("DM_VK_PRETRANSFORM=%d: new swapchain", w); g_recreate = 1; } rw = w; }
     if (!g_swap || g_recreate) { if (g_swap) { swap_destroy(0); } if (!swap_create()) return 0; }
     vka_img *im = it->src ? vka_tex_ref(it->src) : vka_tex_acquire(it->t.serial);
+    // Pocket Dock diagnostic DM_VK_PRESENT_SERIAL=<serial> (live): that texture's image is presented in place of the window texture (its whole level 0), to look at
+    // an intermediate target of the frame (a lighting buffer, a GBuffer target) on the screen; one that cannot be blitted presents black
+    int dbg_src = 0;
+    { const char *ps = getenv("DM_VK_PRESENT_SERIAL"); unsigned long long sr = ps && *ps ? strtoull(ps, NULL, 0) : 0;
+      { const char *pk = getenv("DM_VK_PRESENT_KEY"); if (pk && *pk && atomic_load(&vka_present_pick)) sr = atomic_load(&vka_present_pick); }
+      { const char *pi = getenv("DM_VK_PRESENT_ID"); if (pi && *pi) { uint64_t vka_tex_id_serial(int id); sr = vka_tex_id_serial(atoi(pi)); } }
+      if (sr && !it->src) { vka_img *alt = vka_tex_acquire(sr); if (alt) { vka_tex_drop(im); im = alt; dbg_src = 1; { static unsigned long long said; if (said != sr) { said = sr; VLOG("debug present: serial %llu %ux%u VkFormat %d layers %u", sr, alt->w, alt->h, (int)alt->f.vk, alt->layers); } } }
+          else { static unsigned long long told; if (told != sr) { told = sr; VLOG("DM_VK_PRESENT_SERIAL=%llu: no image of that serial", sr); } } } }
+    { static _Atomic int n; int k = atomic_fetch_add(&n, 1); if (VKA_ENV("DM_VK_IMGSLOT_LOG", 0) && k % 120 == 0) VLOG("present serial %llu image %p gpu_owned %d last_frame %llu last_fence %llu (frame %llu fence %llu) %ux%u", (unsigned long long)it->t.serial, (void *)im, im ? im->gpu_owned : -1, im ? (unsigned long long)im->last_frame : 0ull, im ? (unsigned long long)im->last_fence : 0ull, (unsigned long long)vka_frame(), (unsigned long long)vka_fence_last(), im ? im->w : 0, im ? im->h : 0); }
     g_pfmt = present_fmt(it, im); int ownfmt = im && g_pfmt != raw_unorm_twin(im->f.vk);   // a view in the window texture's format: sampled, never blitted (a blit reads the image's format)
     unsigned k = g_fi++ % NFRAME;
     if (!g_fr[k].cb) {
@@ -861,7 +874,7 @@ static int present_one(const pq_item *it) {
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vk.vkBeginCommandBuffer(cb, &bi);
     int cx = 0, cy = 0, cw = im ? (int)im->w : 1, ch = im ? (int)im->h : 1;
-    if (it->has_crop && it->crop[2] > 0 && it->crop[3] > 0) { cx = it->crop[0]; cy = it->crop[1]; cw = it->crop[2]; ch = it->crop[3]; }
+    if (!dbg_src && it->has_crop && it->crop[2] > 0 && it->crop[3] > 0) { cx = it->crop[0]; cy = it->crop[1]; cw = it->crop[2]; ch = it->crop[3]; }
     int ew = (int)(rot_quarter(g_pre) ? g_ext.height : g_ext.width), eh = (int)(rot_quarter(g_pre) ? g_ext.width : g_ext.height);   // the display, as the user sees it
     // Fit (keep aspect) or stretch to the whole display (DM_VK_STRETCH), at DM_VK_PICTURE_SIZE % of that, placed by nxhost_picture_place; all live (the in-game panel
     // sends the switches through DM_CTL and gives the launcher's touch mapping the same rectangle, PictureFit.rect)
@@ -938,8 +951,23 @@ static int present_one(const pq_item *it) {
                           (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) && !nearest_wanted() ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     } else if (im && !blit) VRED_ONCE("window texture serial %llu (format %#x) cannot be blitted to the swapchain: presented black", (unsigned long long)im->serial, im->d.format);
     if (blit >= 0) vka_img_barrier(cb, g_simg[idx], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    {   // Pocket Dock diagnostic: a tiny texture presented by DM_VK_PRESENT_ID / _SERIAL / _KEY (an exposure value) is also copied out and its first words logged
+        static vka_span rb; static int rb_ok = -1, rb_n; static uint64_t rb_serial;
+        if (rb_ok > 0 && rb_n && !(g_fi % 30)) { const uint32_t *u = (const uint32_t *)(rb.ptr); const float *fl = (const float *)u;
+            VLOG("present peek: serial %llu: %08x %08x %08x %08x (%g %g %g %g)", (unsigned long long)rb_serial, u[0], u[1], u[2], u[3], fl[0], fl[1], fl[2], fl[3]); }
+        if (dbg_src && im && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->w * im->h <= 64 && im->samples == 1) {
+            if (rb_ok < 0) rb_ok = vka_static(4096, 256, &rb) ? 1 : 0;
+            if (rb_ok > 0) { vka_barrier(cb); VkBufferImageCopy r = {rb.off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {im->w, im->h, 1}};
+                vk.vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, rb.buf, 1, &r); rb_n = 1; rb_serial = im->serial; }
+        }
+    }
     ovl_draw(cb, k, idx);   // the launcher's overlay over the picture (generated frames too)
     if (!it->src) vka_ctl_shot_record(cb, im, g_pfmt, cx, cy, cw, ch);   // the game's own frames only
+    // Pocket Dock diagnostic DM_VK_PRESENT_CLEAR=1 (live): the window texture cleared to magenta once presented, so a frame the game does not write again shows magenta
+    if (!it->src && im && VKA_ENV("DM_VK_PRESENT_CLEAR", 0) && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+        vka_barrier(cb); VkClearColorValue mg = {{1, 0, 1, 1}}; VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vk.vkCmdClearColorImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &mg, 1, &rg); vka_barrier(cb);
+    }
     vk.vkEndCommandBuffer(cb);
     VkSemaphore ws[2] = {g_fr[k].acq, V.tl}; uint64_t wv[2] = {0, it->fence}; VkPipelineStageFlags st[2] = {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};   // the image's first barrier is ALL_COMMANDS
     VkTimelineSemaphoreSubmitInfo ti = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 2, .pWaitSemaphoreValues = wv, .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = wv};

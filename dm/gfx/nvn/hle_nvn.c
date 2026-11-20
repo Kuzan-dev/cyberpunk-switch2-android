@@ -889,8 +889,8 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     }
     {   // DM_NVN_TEXINFO=WxH also logs every texture of that size as it is initialized (render targets included): which ones share storage, and how their descriptions differ
         static int ti = -1; static uint32_t tw, th;
-        if (ti < 0) { const char *e = getenv("DM_NVN_TEXINFO"); ti = e && sscanf(e, "%ux%u", &tw, &th) == 2; }
-        if (ti && o->d.width == tw && o->d.height == th) { static uint64_t n; if (n++ < 200) LOG("[nvn] TEXINFO init ser=%llu mem=%p pool=%p(mem %p size %#llx flags %#x) off=%#llx target=%d format=%#x flags=%#x samples=%d %ux%ux%u levels=%u stride=%u size=%#llx",
+        if (ti < 0) { const char *e = getenv("DM_NVN_TEXINFO"); ti = e && sscanf(e, "%ux%u", &tw, &th) == 2; if (e && !strcmp(e, "all")) { ti = 1; tw = th = 0; } }   // (Pocket Dock: `all`, every texture)
+        if (ti && ((o->d.width == tw && o->d.height == th) || !tw)) { static uint64_t n; if (n++ < 2000) LOG("[nvn] TEXINFO init ser=%llu mem=%p pool=%p(mem %p size %#llx flags %#x) off=%#llx target=%d format=%#x flags=%#x samples=%d %ux%ux%u levels=%u stride=%u size=%#llx",
             (unsigned long long)o->serial, (void *)o->mem, (void *)o->pool, o->pool ? (void *)o->pool->mem : NULL, o->pool ? (unsigned long long)o->pool->size : 0ull, o->pool ? o->pool->flags : 0,
             (unsigned long long)o->off, o->d.target, o->d.format, o->d.flags, o->d.samples, o->d.width, o->d.height, o->d.depth, o->d.levels, o->d.stride, (unsigned long long)o->L.size); }
     }
@@ -1564,8 +1564,13 @@ NVN(nvnCommandBufferBarrier, void, NVNcommandBuffer *c, int bits) { *(int32_t *)
 NVN(nvnCommandBufferSetTexturePool, void, NVNcommandBuffer *c, const NVNtexturePool *p) { REC(c, OP_SET_TEX_POOL, p_set_pool)->pool = (const dpool_t *)p; CB(c)->tex_base = dpool_base(&g_tpt, p); }
 NVN(nvnCommandBufferSetSamplerPool, void, NVNcommandBuffer *c, const NVNsamplerPool *p) { REC(c, OP_SET_SAMP_POOL, p_set_pool)->pool = (const dpool_t *)p; CB(c)->samp_base = dpool_base(&g_spt, p); }
 
+int nvn_sparse_resolve(uint64_t a, uint64_t n, uint64_t *phys);   // (below)
 NVN(nvnCommandBufferCopyBufferToTexture, void, NVNcommandBuffer *c, NVNbufferAddress src, const NVNtexture *t, const NVNtextureView *v,
     const NVNcopyRegion *r, int flags) {
+    { static int lim = -1; static _Atomic int k; if (lim < 0) { const char *e = getenv("DM_NVN_B2T_LOG"); lim = e ? atoi(e) : 0; }   // DM_NVN_B2T_LOG=<n>: the first n buffer → texture copies
+      if (atomic_load(&k) < lim) { atomic_fetch_add(&k, 1); const tex_t *tt = CTX(t); uint64_t ph = 0; int sp = nvn_sparse_resolve(src, 16, &ph);
+          LOG("[nvn] CopyBufferToTexture src %#llx%s%#llx → serial %llu %ux%u format %#x mem %p pool flags %#x region %d,%d %dx%d flags %#x mid %016llx", (unsigned long long)src, sp ? " (sparse → " : " (", (unsigned long long)ph,
+              (unsigned long long)tt->serial, tt->d.width, tt->d.height, tt->d.format, (void *)tt->mem, tt->pool ? tt->pool->flags : 0, r->xoffset, r->yoffset, r->width, r->height, flags, (unsigned long long)(nvn_shader_code_readable(src + (uint64_t)r->width * r->height / 2, 8) || 1 ? *(const volatile uint64_t *)(uintptr_t)(src + (uint64_t)r->width * (r->height / 2) + r->width / 2) : 0)); } }
     shp_bind(SHK_COPY, src, 0);
     p_copy_b2t *o = REC_SNAP(c, OP_COPY_B2T, p_copy_b2t, 1); o->src = src; o->tex = tex_snap(o, SNAP_OFF(p_copy_b2t), 0, t, (uint64_t)__builtin_return_address(0)); copy_view(&o->view, &o->has_view, v); o->r = *r; o->flags = flags;
 }
@@ -1754,7 +1759,6 @@ static const char *const g_nops[] = {
     "nvnCommandBufferBindShadingRateImage",
     "nvnCommandBufferSetShadingRatePaletteMode",
     "nvnCommandBufferShadingRateImagePalette",
-    "nvnWindowFinalize",
 };
 __attribute__((constructor)) static void nvn_nops_register(void) {
     // Empty implementations overwrite the unimplemented stubs after the slot table is initialized; a misspelled name (not in main's name table) reports a failure and aborts at startup
@@ -1796,9 +1800,14 @@ NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
     memset(o, 0, sizeof *o); o->magic = MAGIC('W', 'I', 'N', 'D'); o->native = s->native; o->ntex = s->ntex; o->interval = s->interval;
     memcpy(o->tex, s->tex, sizeof o->tex);
     for (int i = 0; i < o->ntex; i++) if (o->tex[i]) mtl_xv_window_tex(CTX(o->tex[i])->serial);
+    { static _Atomic int nlog; if (atomic_fetch_add(&nlog, 1) >= 8) return 1; }   // (Cyberpunk 2077 initializes its window again thousands of times: the first ones are enough)
     LOG("[nvn] WindowInitialize swap chain %d textures, interval %d, first %dx%d format %#x", o->ntex, o->interval,
         o->ntex && o->tex[0] ? (int)CTX(o->tex[0])->d.width : 0, o->ntex && o->tex[0] ? (int)CTX(o->tex[0])->d.height : 0, o->ntex && o->tex[0] ? CTX(o->tex[0])->d.format : 0);
     return 1;
+}
+// (Pocket Dock: the caller of the first few, for a game that finalizes and initializes its window again and again: Cyberpunk 2077 does it every frame)
+NVN_NOPROTO(nvnWindowFinalize, void, NVNwindow *w) {
+    static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) { module_t *m = module_of(__builtin_return_address(0)); LOG("[nvn] WindowFinalize %p from %s+%#llx", (void *)w, m ? m->name : "?", m ? (unsigned long long)((uint64_t)__builtin_return_address(0) - (uint64_t)m->base) : 0ULL); }
 }
 NVN(nvnWindowGetPresentInterval, int, const NVNwindow *w) { return ((const win_t *)w)->interval; }   // Link's Awakening reads it back every frame
 NVN(nvnWindowSetPresentInterval, void, NVNwindow *w, int v) {
@@ -2752,7 +2761,13 @@ NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappi
     pthread_mutex_unlock(&g_vp_mu);
     for (int i = 0; i < n; i++) if (r[i].phys) pc_use((const pool_t *)r[i].phys, 'm', r[i].poff, r[i].size);   // (requested: counted whether or not they succeed)
     for (int i = 0; i < n; i++) if (r[i].phys && ((const pool_t *)r[i].phys)->mem) shp_bind(SHK_MAP, (uint64_t)(uintptr_t)((const pool_t *)r[i].phys)->mem + r[i].poff, r[i].size);   // (Shader-code pools: a data use)
-    if (v) return (NVNboolean)ok;
+    if (v) {   // (Pocket Dock) a sparse pool's physical pages are placed when mapped, not at the next raw global memory table (vka_mem_chunks): the frames in between read
+               // the sink (zeros) through pointers into the pool, and Cyberpunk 2077's lighting kept what they gave (the frame burnt white). DM_VK_GMEM_PLACE_MAP=0: as before
+        static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_GMEM_PLACE_MAP"); on = !(e && *e == '0'); }
+        if (on) for (int i = 0; i < n; i++) if (r[i].phys && ((const pool_t *)r[i].phys)->mem && r[i].size)
+            mtl_pool_need(((const pool_t *)r[i].phys)->mem + r[i].poff, r[i].size, "a sparse virtual pool's physical pages, at their mapping");
+        return (NVNboolean)ok;
+    }
     for (int i = 0; i < n; i++) {
         const pool_t *ph = (const pool_t *)r[i].phys;
         if (!ph) continue;   // Unmapping (null physical pool): the host keeps the storage as is
@@ -2944,7 +2959,17 @@ NVN(nvnDeviceSetIntermediateShaderCache, void, NVNdevice *d, int n) { (void)d; (
 
 // Window: number of active swapchain textures (the host rotates through the count given at creation; logged once)
 NVN_NOPROTO(nvnWindowBuilderSetNumActiveTextures, void, NVNwindowBuilder *b, int n) { (void)b; ONCE_LOG("WindowBuilderSetNumActiveTextures %d (the host rotates through the SetTextures count)", n); }
-NVN_NOPROTO(nvnWindowSetNumActiveTextures, void, NVNwindow *w, int n) { (void)w; ONCE_LOG("WindowSetNumActiveTextures %d (the host rotates through the SetTextures count)", n); }
+NVN_NOPROTO(nvnWindowSetNumActiveTextures, void, NVNwindow *w, int n) { ((win_t *)w)->nactive = n; ONCE_LOG("WindowSetNumActiveTextures %d (the host rotates through the SetTextures count)", n); }
+// Pocket Dock: NVN2 queue memory statistics (Cyberpunk 2077 reads them every few seconds for its memory budget): the host's queues use no guest memory of their own, so 0
+NVN_NOPROTO(nvnQueueGetTotalCommandMemoryUsed, uint64_t, const void *q) { (void)q; return 0; }
+NVN_NOPROTO(nvnQueueGetTotalControlMemoryUsed, uint64_t, const void *q) { (void)q; return 0; }
+NVN_NOPROTO(nvnQueueGetTotalComputeMemoryUsed, uint64_t, const void *q) { (void)q; return 0; }
+NVN_NOPROTO(nvnQueueGetTotalRayTracingMemoryUsed, uint64_t, const void *q) { (void)q; return 0; }
+NVN_NOPROTO(nvnQueueResetMemoryUsageCounts, void, void *q) { (void)q; }
+NVN_NOPROTO(nvnQueueBuilderSetRayTracingMemorySize, void, void *b, uint64_t n) { (void)b; (void)n; }
+NVN_NOPROTO(nvnProgramBuilderSetDebugDataHashes, void, void *b, const void *h) { (void)b; (void)h; }
+// Pocket Dock: read back (Cyberpunk 2077 asks every time it checks its swap chain): the count it set, else every texture of the window, as NVN starts it
+NVN_NOPROTO(nvnWindowGetNumActiveTextures, int, const NVNwindow *w) { const win_t *o = (const win_t *)w; return o->nactive > 0 ? o->nactive : o->ntex; }
 
 // Command buffer memory usage: record bytes written in this recording (accumulated across segments; the host does not use control memory, always 0); the memory callback switch is ignored.
 // It used to be cur - begin: once a recording overflowed into a host segment, cur is in host memory (an address below the guest begin) and it returned 0. SMBW asks for this value after recording each material setup handle,
@@ -3114,9 +3139,13 @@ NVN_NOPROTO(nvnCommandBufferEvaluateDlss, void, NVNcommandBuffer *c, const dlss_
 // as c[24] (DMSH_PUSH_BANK; NVN2 compute's own c0 layout starts with them, which the translator maps there). Donkey Kong Bananza's upscaler pushes (1 / w, 1 / h, w, h) of its
 // target for its graphics passes, and two integer rectangles (source, destination) for its compute network
 static void push_const(NVNcommandBuffer *c, int compute, uint64_t w, uint64_t off, uint64_t n, const void *data) {
-    if (w) { static int once; if (!once++) LOG("[RED] push constants with the word before the offset %#llx: its meaning is not known", (unsigned long long)w); }
-    if (off + n > DMSH_PUSH_SIZE || !data) { static int k; if (k++ < 8) LOG("[RED] push constants at %#llx + %#llx: beyond the host's %#x-byte block, dropped", (unsigned long long)off, (unsigned long long)n, DMSH_PUSH_SIZE); return; }
-    p_push_const *r = RECN(c, OP_PUSH_CONST, p_push_const, data, n); r->compute = (uint16_t)compute; r->offset = (uint16_t)off; r->size = (uint32_t)n; memcpy(r->data, data, n);
+    // w: the block (dmsh_abi.h DMSH_PUSH_BLOCKS), held at w * DMSH_PUSH_SIZE in the push bank
+    { static _Atomic int k; static int lim = -1; if (lim < 0) { const char *e = getenv("DM_NVN_PUSH_LOG"); lim = e ? atoi(e) : 0; }
+      if (atomic_load(&k) < lim) { atomic_fetch_add(&k, 1); const uint32_t *d = data; LOG("[nvn] push %s block %llu off %#llx n %#llx: %08x %08x %08x %08x %08x %08x", compute ? "compute" : "graphics", (unsigned long long)w, (unsigned long long)off, (unsigned long long)n,
+          n > 0 && d ? d[0] : 0, n > 4 && d ? d[1] : 0, n > 8 && d ? d[2] : 0, n > 12 && d ? d[3] : 0, n > 16 && d ? d[4] : 0, n > 20 && d ? d[5] : 0); } }   // DM_NVN_PUSH_LOG=<n>: the first n pushes
+    if (w >= DMSH_PUSH_BLOCKS) { static int once; if (!once++) LOG("[RED] %s push constants into block %llu (%#llx + %#llx): the host keeps %d, dropped", compute ? "compute" : "graphics", (unsigned long long)w, (unsigned long long)off, (unsigned long long)n, DMSH_PUSH_BLOCKS); return; }
+    if (off > DMSH_PUSH_SIZE || n > DMSH_PUSH_SIZE - off || !data) { static int k; if (k++ < 8) LOG("[RED] push constants at %#llx + %#llx: beyond the host's %#x-byte block, dropped", (unsigned long long)off, (unsigned long long)n, DMSH_PUSH_SIZE); return; }
+    p_push_const *r = RECN(c, OP_PUSH_CONST, p_push_const, data, n); r->compute = (uint16_t)compute; r->offset = (uint16_t)(w * DMSH_PUSH_SIZE + off); r->size = (uint32_t)n; memcpy(r->data, data, n);
 }
 NVN_NOPROTO(nvnCommandBufferPushGraphicsConstants, void, NVNcommandBuffer *c, uint64_t w, uint64_t off, uint64_t n, const void *data) { push_const(c, 0, w, off, n, data); }
 NVN_NOPROTO(nvnCommandBufferPushComputeConstants, void, NVNcommandBuffer *c, uint64_t w, uint64_t off, uint64_t n, const void *data) { push_const(c, 1, w, off, n, data); }
@@ -3213,6 +3242,89 @@ static struct vpool *vpool_at(const void *pool, uint64_t a) {   // caller holds 
     if (hit && (const void *)hit->pool == pool) return hit;
     for (int k = 0; k < g_nvp; k++) { v = g_vp[k]; if ((const void *)v->pool == pool && a >= (uint64_t)(uintptr_t)v->base && a < (uint64_t)(uintptr_t)v->base + v->size) return v; }
     return hit;   // (a stale pool pointer: the live pool reserved at a, if any)
+}
+// Pocket Dock (Android, where virtual pool pages are not aliased onto their physical pages: vpool_map): the physical address behind [a, a+n) of a sparse virtual pool, when one
+// run of consecutive physical pages backs all of it (→ 1), so the Vulkan replay can give the GPU the physical pool's placed memory for an address of the virtual pool (vka_mem.c
+// vka_addr). Cyberpunk 2077 (REDengine 4) keeps its index buffers in such pools: 14 % of its draws were skipped as "not in placed guest RAM". The pool is found by address alone
+// Pocket Dock: every run of virtual pages backed by consecutive physical pages, in address order of the pools (fn(arg, virtual start, virtual end, physical start)), for the
+// replay's raw global memory table (vka_mem.c vka_mem_chunks): a shader that loads through an address of a sparse virtual pool reaches the physical pool's placed memory
+void nvn_sparse_runs(void (*fn)(void *, uint64_t, uint64_t, uint64_t), void *arg) {
+    if (!g_nvp) return;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int k = 0; k < g_nvp; k++) {
+        const struct vpool *v = g_vp[k]; uint64_t base = (uint64_t)(uintptr_t)v->base, rv = 0, rp = 0, rn = 0;
+        if (!v->pt) continue;
+        for (uint64_t leaf = 0; leaf < (v->size + (2u << 20) - 1) >> 21; leaf++) {
+            const vpte *l = v->pt[leaf];
+            if (!l) { if (rn) { fn(arg, base + rv, base + rv + rn, rp); rn = 0; } continue; }
+            for (unsigned i = 0; i < VPT_LEAF; i++) {
+                uint64_t o = (leaf << 21) + ((uint64_t)i << 12); const uint8_t *ph = l[i].phys;
+                if (ph && rn && o == rv + rn && (uint64_t)(uintptr_t)ph == rp + rn) { rn += 0x1000; continue; }
+                if (rn) { fn(arg, base + rv, base + rv + rn, rp); rn = 0; }
+                if (ph) { rv = o; rp = (uint64_t)(uintptr_t)ph; rn = 0x1000; }
+            }
+        }
+        if (rn) fn(arg, base + rv, base + rv + rn, rp);
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+}
+int nvn_sparse_resolve(uint64_t a, uint64_t n, uint64_t *phys) {
+    if (!g_nvp) return 0;
+    pthread_mutex_lock(&g_vp_mu);
+    int lo = 0, hi = g_nvp, ok = 0;
+    while (lo < hi) { int m = (lo + hi) / 2; if ((uint64_t)(uintptr_t)g_vp[m]->base <= a) lo = m + 1; else hi = m; }
+    struct vpool *v = lo ? g_vp[lo - 1] : NULL;
+    uint64_t base = v ? (uint64_t)(uintptr_t)v->base : 0;
+    if (v && a < base + v->size && n && a + n <= base + v->size) {
+        uint64_t o = a - base, pg = o & ~0xFFFull;
+        const vpte *e = vpt_get(v, pg);
+        if (e && e->phys) {
+            ok = 1;
+            for (uint64_t at = pg + 0x1000; at < o + n && ok; at += 0x1000) { const vpte *f = vpt_get(v, at); ok = f && f->phys == e->phys + (at - pg); }
+            if (ok) *phys = (uint64_t)(uintptr_t)e->phys + (o & 0xFFF);
+        }
+    }
+    pthread_mutex_unlock(&g_vp_mu); return ok;
+}
+// Pocket Dock: the bytes from a that one run of consecutive physical pages backs (at most max), the physical address of a in *phys; 0 when a lies in no sparse virtual
+// pool or its page is unmapped. nvn_sparse_resolve(a, 1) proved only a's own page, and the replay used to give the GPU the physical memory after it as if the virtual
+// pages went on there (vka_mem.c vka_addr_run): a vertex, uniform or storage buffer of Cyberpunk 2077 spanning pages mapped elsewhere read another resource's bytes
+// (meshes exploded into "shards" covering the view, in about half of the runs: where streaming put the pages)
+uint64_t nvn_sparse_contig(uint64_t a, uint64_t max, uint64_t *phys) {
+    if (!g_nvp || !max) return 0;
+    pthread_mutex_lock(&g_vp_mu);
+    int lo = 0, hi = g_nvp; uint64_t n = 0;
+    while (lo < hi) { int m = (lo + hi) / 2; if ((uint64_t)(uintptr_t)g_vp[m]->base <= a) lo = m + 1; else hi = m; }
+    struct vpool *v = lo ? g_vp[lo - 1] : NULL;
+    uint64_t base = v ? (uint64_t)(uintptr_t)v->base : 0;
+    if (v && v->pt && a < base + v->size) {
+        uint64_t o = a - base, pg = o & ~0xFFFull, end = base + v->size - a < max ? base + v->size - a : max;
+        const vpte *e = vpt_get(v, pg);
+        if (e && e->phys) {
+            n = 0x1000 - (o & 0xFFF);
+            for (uint64_t at = pg + 0x1000; n < end; at += 0x1000, n += 0x1000) { const vpte *f = vpt_get(v, at); if (!f || f->phys != e->phys + (at - pg)) break; }
+            if (n > end) n = end;
+            *phys = (uint64_t)(uintptr_t)e->phys + (o & 0xFFF);
+        }
+    }
+    pthread_mutex_unlock(&g_vp_mu); return n;
+}
+// Pocket Dock: n bytes at a of a sparse virtual pool, page by page through its page table (unmapped pages read as 0); 0 when a lies in no sparse virtual pool
+int nvn_sparse_gather(uint64_t a, void *dst, uint64_t n) {
+    if (!g_nvp) return 0;
+    pthread_mutex_lock(&g_vp_mu);
+    int lo = 0, hi = g_nvp;
+    while (lo < hi) { int m = (lo + hi) / 2; if ((uint64_t)(uintptr_t)g_vp[m]->base <= a) lo = m + 1; else hi = m; }
+    struct vpool *v = lo ? g_vp[lo - 1] : NULL;
+    uint64_t base = v ? (uint64_t)(uintptr_t)v->base : 0;
+    if (!v || !v->pt || a >= base + v->size) { pthread_mutex_unlock(&g_vp_mu); return 0; }
+    for (uint64_t p = 0, o = a - base; p < n;) {
+        uint64_t at = o + p, k = 0x1000 - (at & 0xFFF); if (k > n - p) k = n - p;
+        const vpte *e = at < v->size ? vpt_get(v, at) : NULL;
+        if (e && e->phys) memcpy((uint8_t *)dst + p, e->phys + (at & 0xFFF), k); else memset((uint8_t *)dst + p, 0, k);
+        p += k;
+    }
+    pthread_mutex_unlock(&g_vp_mu); return 1;
 }
 int nvn_sparse_pool(const void *pool) { return pool && ((const pool_t *)pool)->vp; }   // no lock: set at Initialize, cleared at the first mapping (an aliased pool) or Finalize; called per texture lookup
 uint64_t nvn_sparse_gen(void) { return atomic_load(&g_vp_gen); }
@@ -3363,6 +3475,9 @@ static int write_region_bl(const tex_t *t, unsigned level, unsigned layer, const
     return 0;
 }
 static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, const uint8_t *src, size_t row, size_t img) {
+    { static int lim = -1; static _Atomic int k; if (lim < 0) { const char *e = getenv("DM_NVN_WT_LOG"); lim = e ? atoi(e) : 0; }   // DM_NVN_WT_LOG=<n>: the first n WriteTexels
+      if (atomic_load(&k) < lim) { atomic_fetch_add(&k, 1); LOG("[nvn] WriteTexels serial %llu %ux%u format %#x mem %p pool %p flags %#x region %d,%d %dx%d src %p first %02x %02x %02x %02x", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format,
+          (void *)t->mem, (void *)t->pool, t->pool ? t->pool->flags : 0, r->xoffset, r->yoffset, r->width, r->height, src, src ? src[0] : 0, src ? src[1] : 0, src ? src[r->width / 2] : 0, src ? src[r->width] : 0); } }
     if (!t->mem) { LOG("[RED] WriteTexels: texture has no storage"); return; }
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     if (!bpb) { ONCE_LOG("[RED] WriteTexels: unknown format %#x", t->d.format); return; }

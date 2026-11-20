@@ -2,6 +2,7 @@ package dev.nxnative.android;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.content.Context;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
@@ -66,6 +67,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private TouchControls controls;
     private SidePanel panel;
     private View handle;   // the panel's strip along the right edge (clean mode hides it too; Back still opens the panel)
+    private PocketPauseMenu pocketPause;
     private final HashSet<Integer> pads = new HashSet<>();   // the gamepads with a player: the on-screen controls hide while there is one
     private PadOrder order;   // which gamepad gets a player, and which is player 1 (hostSetup)
     // The in-game panel with a controller (PadPanel): the open / close combination; the pad keys the host holds down (released when the panel opens: releaseGameInput),
@@ -73,13 +75,19 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private PadPanel.Combo combo = new PadPanel.Combo(PadPanel.OPEN_BOTH);
     private final HashMap<Integer, HashSet<Integer>> gameKeys = new HashMap<>();
     private final HashSet<Integer> panelKeys = new HashSet<>();
-    private final Runnable comboHeld = () -> { if (panel != null && combo.fire(android.os.SystemClock.uptimeMillis())) panel.padToggle(); };
+    private final Runnable comboHeld = () -> { if (combo.fire(android.os.SystemClock.uptimeMillis())) togglePauseMenu(); };
+    private void togglePauseMenu() {
+        if (panel != null && panel.isOpen()) panel.close();
+        else if (pocketPause != null) pocketPause.padToggle();
+        else if (panel != null) panel.padToggle();
+    }
     private File log;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private PadMotion padMotion;   // a gamepad's own gyroscope and accelerometer as its player's six-axis sensor (PadMotion), the phone's own sensors stay the host's
     private volatile Rumble rumble;   // the game's vibration on the controller's or the phone's vibrator
     private boolean input, started;
     private boolean clean;   // the saved clean picture: stats, log, tag, controls and the panel strip hidden together
+    boolean pausedByPanel;   // (PocketDockBridge too)
     private InputManager inputManager;
     private AudioManager audio;
     private AudioFocusRequest focus;
@@ -94,8 +102,64 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private volatile AudioDeviceCallback route;
     private boolean routeReady;
 
+    /**
+     * Pocket Dock's shell (dev.nxnative.android.PocketDockBridge, compiled only into Pocket Dock): inside it, the shell owns the screens, the
+     * controllers and the pause; this activity only runs the game. Found by name, so this app builds and runs without it.
+     */
+    interface PocketDockRoute { boolean key(KeyEvent e); boolean motion(MotionEvent e); void openPause(); void destroy(); }
+    PocketDockRoute pd;
+    private static final Class<?> BRIDGE = bridgeClass();
+    private static Class<?> bridgeClass() { try { return Class.forName("dev.nxnative.android.PocketDockBridge"); } catch (Throwable t) { return null; } }
+    private boolean bridged() { return BRIDGE != null && getIntent().getBooleanExtra("pocketdock", false); }
+
+    // Pocket Dock: the TV as a presentation of this screen (no window of its own there, so the phone's desktop mode puts no title bar over the game): the
+    // activity stays on the phone, and the game's whole screen (picture, pause, overlay) shows on the TV, as nx2android's games do (org.nx2a.ExternalDisplay)
+    static final String EXTRA_TV = "dev.kuzan.pocketdock.TV_DISPLAY";
+    private Display tvDisplay; private android.app.Presentation tvShow; private android.content.res.Resources tvRes;
+    @Override public android.content.res.Resources getResources() { return tvRes != null ? tvRes : super.getResources(); }
+    private void pickTv() {
+        int want = getIntent().getIntExtra(EXTRA_TV, Display.INVALID_DISPLAY);
+        if (want == Display.INVALID_DISPLAY) return;
+        android.hardware.display.DisplayManager dm = getSystemService(android.hardware.display.DisplayManager.class);
+        Display d = dm != null ? dm.getDisplay(want) : null;
+        if (d == null || d.getState() == Display.STATE_OFF) return;
+        tvDisplay = d; tvRes = createDisplayContext(d).getResources();   // sizes in dp and sp as on the TV
+        android.util.Log.i("nxnative", "TV: presentation on " + d.getName());
+    }
+    private void showOn(FrameLayout root) {
+        if (tvDisplay == null) { setContentView(root); return; }
+        FrameLayout phone = new FrameLayout(this); phone.setBackgroundColor(Color.BLACK);
+        TextView note = new TextView(this); note.setText("Jugando en la pantalla externa"); note.setTextColor(0xFF777777); note.setGravity(Gravity.CENTER);
+        phone.addView(note, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        setContentView(phone);
+        android.app.Presentation p = new android.app.Presentation(this, tvDisplay) {
+            // the controller's keys go to the game, whichever screen has the focus
+            @Override public boolean dispatchKeyEvent(KeyEvent e) { return GameActivity.this.dispatchKeyEvent(e); }
+            @Override public boolean dispatchGenericMotionEvent(MotionEvent e) { return GameActivity.this.dispatchGenericMotionEvent(e); }
+        };
+        p.setContentView(root);
+        android.view.Window w = p.getWindow();
+        if (w != null) {
+            w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+            w.setDecorFitsSystemWindows(false);
+        }
+        // the TV unplugged: the game comes back to the phone's screen
+        p.setOnDismissListener(di -> {
+            if (tvShow != p || isFinishing() || isDestroyed()) return;
+            tvShow = null; tvDisplay = null; tvRes = null;
+            android.util.Log.i("nxnative", "TV: gone, the game back on the phone");
+            ((android.view.ViewGroup) root.getParent()).removeView(root);
+            setContentView(root); immersive();
+            if (controls != null) controls.setMode(TouchControls.mode(this));
+        });
+        tvShow = p;
+        try { p.show(); }
+        catch (RuntimeException e) { android.util.Log.w("nxnative", "TV: presentation failed", e); tvShow = null; tvDisplay = null; tvRes = null; ((android.view.ViewGroup) root.getParent()).removeView(root); setContentView(root); }
+    }
+
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        pickTv();
         fitOrientation();
         setShowWhenLocked(true);
         setTurnScreenOn(true);
@@ -106,6 +170,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         ExitWatch.game(this, id, getIntent().getStringExtra("name"), saved == null && !hostRunning);
         try {
             Native.load(id);
+            int audioDev = getIntent().getIntExtra("dev.kuzan.pocketdock.AUDIO_DEVICE", 0);
+            if (audioDev > 0) Native.audioSetDevice(audioDev);
         } catch (IllegalStateException e) {
             setContentView(new FrameLayout(this));
             fail(e.getMessage());
@@ -118,6 +184,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         root.addView(surface);
         // The log's last lines (tail()): bottom left, one block only as high as its text, so it stays clear of the build tag in the corner above
         overlay = overlayText(Gravity.BOTTOM | Gravity.START, 1f);
+        if (getIntent().getBooleanExtra("pocketdock", false) && !TouchControls.showLog(this)) overlay.setVisibility(View.GONE);
         root.addView(overlay, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.START));
         // The on-screen controls take every touch and pass it to the host, which tells controls from touchscreen fingers
         controls = new TouchControls(this, Native.hasInput());
@@ -142,15 +209,30 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         tagBlock = new Overlay.Block(0, tagPic);
         fpsBlock = new Overlay.Block(1, overlayText(Gravity.TOP | Gravity.END, 0.85f));
         stats = new Overlay(this);
+        stats.compact = getIntent().getBooleanExtra("pocketdock", false);
         panel = new SidePanel(this, new SidePanel.Rows() {
             @Override public void controls(LinearLayout box) { controls.controlRows(GameActivity.this, box); }
             @Override public void position(LinearLayout box) { controls.positionRows(GameActivity.this, box); }
         });
         root.addView(panel, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        controls.openSettings = panel::open;
+        int[] pb = PadPanel.confirmBack(Prefs.padMap(this, id), Prefs.xboxButtons(this, id) == 2 ? 2 : 0);
+        if (getIntent().getBooleanExtra("pocketdock", false) && !bridged()) {
+            pocketPause = new PocketPauseMenu(this, id, panel);
+            pocketPause.padButtons(pb);
+            pocketPause.onOpen = () -> { releaseGameInput(); if (!paused) { pausedByPanel = true; pause(); } };
+            pocketPause.onClose = () -> { if (pausedByPanel) { pausedByPanel = false; unpause(); } };
+            root.addView(pocketPause, root.indexOfChild(panel), new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        }
+        controls.openSettings = pocketPause != null ? pocketPause::open : panel::open;
         combo = new PadPanel.Combo(Prefs.panelPad(this, id));   // Settings › Controller: in-game panel
-        panel.padButtons(PadPanel.confirmBack(Prefs.padMap(this, id), Prefs.xboxButtons(this, id) == 2 ? 2 : 0));   // the game's own A and B, as the host maps them from this start
-        panel.onOpen = this::releaseGameInput;
+        panel.padButtons(pb);   // the game's own A and B, as the host maps them from this start
+        panel.onOpen = () -> { releaseGameInput(); if (!paused) { pausedByPanel = true; pause(); } };
+        // Pocket Dock: the advanced panel and the notes over the game in the same pixel type as its pause (Fusion Pixel, OFL, assets/fonts)
+        if (getIntent().getBooleanExtra("pocketdock", false)) {
+            Typeface px = pixelFont();
+            if (px != null) root.getViewTreeObserver().addOnGlobalLayoutListener(() -> pixelText(panel, px));
+        }
+        panel.onClose = () -> { if (pausedByPanel) { pausedByPanel = false; unpause(); } };
         // The layout editor needs the whole screen: the panel closes, and Paused (over the controls: its first tap would continue the game) hides while it is open;
         // the game stays paused
         controls.onEditStart = () -> { panel.close(); pausedView.setVisibility(View.GONE); };
@@ -173,7 +255,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         root.addView(handle, root.indexOfChild(panel), new FrameLayout.LayoutParams(Math.round(20 * dp), Math.round(140 * dp), Gravity.END | Gravity.TOP));
         // Auto with a gamepad connected, or Off: the handle goes with the controls (Back or a gamepad's Home button opens the panel)
         controls.onSwitch = v -> updateHandle(v);
-        controls.setMode(TouchControls.mode(this, id));
+        boolean tv = onTv();
+        controls.setMode(tv ? TouchControls.MODE_OFF : TouchControls.mode(this, id));
+        if (tv) { handle.setVisibility(View.GONE); tvMode(); }
         root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> handle.setTranslationY((b - t) * 0.3f - 70 * dp));
         // Paused (pause(): the in-game panel's Pause, or the screen coming back with pause-on-return on): the game is suspended until a tap, or A / Start on a gamepad.
         // Under the panel and its handle, so Stop stays reachable
@@ -188,7 +272,12 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         root.addView(pausedView, root.indexOfChild(handle), new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         panelHint(root);
         root.setOnApplyWindowInsetsListener((v, in) -> { insetOverlay(in); return in; });   // again whenever the insets change (a turn, a fold)
-        setContentView(root);
+        if (bridged()) {
+            try { pd = (PocketDockRoute) BRIDGE.getMethod("attach", GameActivity.class, FrameLayout.class).invoke(null, this, root); }
+            catch (Throwable t) { android.util.Log.w("nxnative", "Pocket Dock shell: " + t); pd = null; }
+            if (pd != null) { tag.setVisibility(View.GONE); fps.setVisibility(View.GONE); tvDisplay = null; tvRes = null; }   // (its own overlay, the shell's)
+            else showOn(root);
+        } else showOn(root);
         clean(Prefs.clean(this));   // the saved clean picture applies to the controls and the panel strip too, not only to the overlay/log settings
         immersive();
         TextInput.screen(this);
@@ -205,21 +294,25 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         }
     }
 
-    /** The overlay's text (build tag, stats, log lines): all one small size, 8 sp (at 11-12 sp they covered the touch buttons games put in the corners), white with a
-     *  shadow on a faint dark pill with tight padding, so it reads over any scene; touches pass through to the controls */
-    static final int OVERLAY_SP = 8;
+    /** The overlay's text (build tag, stats, log lines): legible on both the phone and a TV (where DisplayMetrics.density is low, so 8 sp would be ~8-12 px) */
+    static final int OVERLAY_SP = 12;
     private TextView overlayText(int gravity, float alpha) {
         TextView t = new TextView(this);
         float dp = getResources().getDisplayMetrics().density;
         t.setTextColor(Color.WHITE);
         t.setShadowLayer(2, 0, 0, Color.BLACK);
-        t.setTextSize(OVERLAY_SP);
+        if (onTv()) {
+            t.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 32f);
+            t.setPadding(12, 6, 12, 6);
+        } else {
+            t.setTextSize(OVERLAY_SP);
+            t.setPadding(Math.round(6 * dp), Math.round(3 * dp), Math.round(6 * dp), Math.round(3 * dp));
+        }
         t.setGravity(gravity);
         t.setAlpha(alpha);
-        t.setPadding(Math.round(3 * dp), Math.round(1 * dp), Math.round(3 * dp), Math.round(1 * dp));
         android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-        bg.setColor(0x80000000);
-        bg.setCornerRadius(3 * dp);
+        bg.setColor(0xb0000000);
+        bg.setCornerRadius(onTv() ? 8f : 5 * dp);
         t.setBackground(bg);
         t.setClickable(false);
         t.setFocusable(false);
@@ -383,8 +476,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
      */
     private void fpsTick() {
         if (stopped || paused) { ui.postDelayed(this::fpsTick, 2000); return; }   // nothing to show: no readings (thermal, battery, the host's counters) while suspended
-        boolean on = overlayOn();
-        CharSequence t = on ? stats.tick() : null, g = on && Prefs.overlayItem(this, "tag") ? tag.getText() : null;
+        boolean on = overlayOn() && pd == null;   // (inside Pocket Dock's shell: its own counter, StatusOverlay; this one drew a second one over it)
+        boolean pocketdock = getIntent().getBooleanExtra("pocketdock", false);
+        CharSequence t = on ? stats.tick() : null, g = on && !pocketdock && Prefs.overlayItem(this, "tag") ? tag.getText() : null;
         boolean host = tagBlock.host(g) & fpsBlock.host(t);   // both every time: a block that is off empties its corner
         fps.setVisibility(!host && t != null ? View.VISIBLE : View.GONE);
         tag.setVisibility(!host && g != null ? View.VISIBLE : View.GONE);
@@ -955,6 +1049,25 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
      * (DM_CTL, read within 100 ms and applied at the next present: vka_present.c), while the touch mapping takes the same rectangle at once (PictureFit.rect).
      * Without a live control file only the next start changes.
      */
+    /**
+     * Pocket Dock's pause: the whole game picture shrunk into its card (l, t, w, h in this window's pixels, a W x H window), as its other games' pause shows the frame,
+     * through the same live lines as the Picture rows; on = false puts back the run's own size and the centred place
+     */
+    void pauseFrame(boolean on, float l, float t, float w, float W, float H) {
+        if (!live()) return;
+        int sz = runPictureSize; float px = 0.5f, py = 0.5f;
+        if (on) {
+            float fitW = Math.min(W, H * 16f / 9f);
+            sz = Math.max(25, Math.min(100, Math.round(w / fitW * 100f)));
+            float picW = fitW * sz / 100f, picH = picW * 9f / 16f;
+            px = W > picW ? Math.max(0f, Math.min(1f, l / (W - picW))) : 0.5f; py = H > picH ? Math.max(0f, Math.min(1f, t / (H - picH))) : 0.5f;
+        }
+        try (java.io.FileWriter fw = new java.io.FileWriter(runCtl, true)) { fw.write("env DM_VK_STRETCH=" + (on ? 0 : runStretch ? 1 : 0) + "\nenv DM_VK_PICTURE_SIZE=" + sz + "\n"); }
+        catch (IOException e) { return; }
+        Native.picturePlace(px, py);
+        if (!on) controls.setPicture(runStretch, runPictureSize);
+    }
+
     void picture(boolean stretch, int sizePct) {
         String id = titleId();
         int sz = PictureFit.size(sizePct);
@@ -1018,7 +1131,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         int hostPaused = Native.paused();
         if (hostPaused < 0) Native.lifecycle(5);   // a host without nxhost_paused: its pause is not known, so it is continued and paused again by the setting alone
         // Pause-on-return only after a real trip to the background: a screen recreated while it showed (a wallpaper colour or theme change) does not pause the game
-        if (hostPaused == 1 || hostInBackground && Prefs.pauseOnReturn(this, titleId())) { paused = true; Native.lifecycle(4); pausedView.setVisibility(View.VISIBLE); }
+        boolean pd = getIntent().getBooleanExtra("pocketdock", false);   // Pocket Dock: no pause of its own on return (it paused by surprise; its pause is the shell's)
+        if (hostPaused == 1 || hostInBackground && !pd && Prefs.pauseOnReturn(this, titleId())) { paused = true; Native.lifecycle(4); pausedView.setVisibility(View.VISIBLE); }
         ui.postDelayed(this::fpsTick, 500);
         pinStart();
         skipStart();
@@ -1037,7 +1151,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 .setPositiveButton(android.R.string.ok, (d, w) -> end()).setCancelable(false).show();
     }
 
-    private void end() {
+    void end() {
         ExitWatch.stopped();
         backToFrontend();
         finish();
@@ -1046,7 +1160,35 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     /** A game a frontend started (FrontendLaunch): the app's task goes behind the frontend, so its stop shows the frontend, not Home */
-    void backToFrontend() { if (getIntent().getBooleanExtra("frontend", false)) moveTaskToBack(true); }
+    void backToFrontend() {
+        if (getIntent().getBooleanExtra("pocketdock", false)) {   // Pocket Dock started it: its home comes back (on the TV when one is connected), as its other games do
+            try {
+                Intent h = new Intent().setClassName("dev.kuzan.pocketdock", "dev.kuzan.pocketdock.HomeActivity")
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                android.app.ActivityOptions opts = android.app.ActivityOptions.makeBasic();
+                opts.setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY);
+                startActivity(h, opts.toBundle());
+            } catch (Exception ignored) { }
+            finishAndRemoveTask();
+            return;
+        }
+        if (getIntent().getBooleanExtra("frontend", false)) moveTaskToBack(true);
+    }
+    /** Pocket Dock: on a screen other than the phone's (the TV): no on-screen controls, and the screen's best 60 Hz mode (a 4K30 TV link would hold the game at 30) */
+    private boolean onTv() { if (tvDisplay != null) return true; Display d = getDisplay(); return d != null && d.getDisplayId() != Display.DEFAULT_DISPLAY; }
+    private void tvMode() {
+        Display d = tvDisplay != null ? tvDisplay : getDisplay(); if (d == null) return;
+        Display.Mode best = null;
+        for (Display.Mode m : d.getSupportedModes()) {
+            if (m.getRefreshRate() < 59f) continue;
+            if (best == null || (long) m.getPhysicalWidth() * m.getPhysicalHeight() > (long) best.getPhysicalWidth() * best.getPhysicalHeight()) best = m;
+        }
+        if (best == null || best.getModeId() == d.getMode().getModeId()) return;
+        android.view.Window win = tvDisplay != null ? (tvShow != null ? tvShow.getWindow() : null) : getWindow();
+        if (win == null) { getWindow().getDecorView().post(this::tvMode); return; }   // (the presentation is made after the views: once it shows)
+        WindowManager.LayoutParams lp = win.getAttributes(); lp.preferredDisplayModeId = best.getModeId(); win.setAttributes(lp);
+        android.util.Log.i("nxnative", "TV: mode " + best.getPhysicalWidth() + "x" + best.getPhysicalHeight() + " @ " + best.getRefreshRate());
+    }
 
     /**
      * The screen goes (Stop, or Android recreating the activity while the game runs, which then attaches a new one): what hostSetup registered is let go, and the
@@ -1055,6 +1197,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
      */
     @Override protected void onDestroy() {
         if (layer != null) { layer.stop(); layer = null; }
+        if (pd != null) { pd.destroy(); pd = null; }
+        if (tvShow != null) { android.app.Presentation p = tvShow; tvShow = null; p.dismiss(); }
         TextInput.gone(this);
         UserPicker.gone(this);
         CtrlScreen.gone(this);
@@ -1073,7 +1217,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     @Override protected void onNewIntent(android.content.Intent i) {
         super.onNewIntent(i);
         String want = i.getStringExtra("title_id"), have = getIntent().getStringExtra("title_id");
-        if (want == null || want.equals(have)) return;
+        if (want == null || want.equals(have)) {
+            // Pocket Dock's phone remote (its screen while the game is on the TV): Abrir pausa, Volver al inicio
+            if (i.getBooleanExtra("pocketdock_stop", false)) { Native.note("stopped from Pocket Dock"); end(); }
+            else if (i.getBooleanExtra("pocketdock_pause", false) && pd != null) pd.openPause();
+            else if (i.getBooleanExtra("pocketdock_pause", false)) { if (pocketPause != null) { if (!pocketPause.isOpen()) pocketPause.open(); } else if (!panel.isOpen()) panel.open(); }
+            return;
+        }
         new AlertDialog.Builder(this).setTitle(Tx.s(R.string.err_name_is_running, getIntent().getStringExtra("name")))
                 .setMessage(Tx.s(R.string.err_stop_it_first_then_start, i.getStringExtra("name")))
                 .setPositiveButton(android.R.string.ok, null).show();
@@ -1180,7 +1330,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             String text = new String(b, StandardCharsets.UTF_8);
             if (text.contains("[nvn] frame ") || text.contains("[longframe]") || text.contains("window frame rate")) drawing = true;   // the host logs these once frames are presented
             if (text.contains("CRASH sig=") || text.contains("FATAL")) failed = true;
-            overlay.setVisibility(!clean && (!drawing || failed || TouchControls.showLog(this)) ? View.VISIBLE : View.GONE);
+            boolean pd = getIntent().getBooleanExtra("pocketdock", false);   // Pocket Dock: no start-up log over the game, only a failure (or the log switch)
+            overlay.setVisibility(!clean && ((!drawing && !pd) || failed || TouchControls.showLog(this)) ? View.VISIBLE : View.GONE);
             String[] lines = text.split("\n");
             StringBuilder s = new StringBuilder();
             for (int i = Math.max(from > 0 ? 1 : 0, lines.length - 8); i < lines.length; i++) s.append(lines[i]).append('\n');
@@ -1206,7 +1357,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         ui.postDelayed(padPlayers, 1000);
         java.util.List<PadOrder.Pad> now = new java.util.ArrayList<>();
         for (int id : inputManager.getInputDeviceIds()) { InputDevice d = InputDevice.getDevice(id); if (gamepadLike(d)) now.add(pad(d)); }
-        order.start(now);   // best first: an external controller is player 1 before a phone's own gamepad-like device (PadOrder)
+        order.start(pd != null ? new java.util.ArrayList<>() : now);   // (inside Pocket Dock's shell: only its virtual pads, PocketDockBridge)   // best first: an external controller is player 1 before a phone's own gamepad-like device (PadOrder)
         Native.motionRotation(getDisplay().getRotation());
         if (resumedNow && !paused) { Native.motionStart(); padMotion.resume(); }   // the screen was resumed before the game started (onResume then did nothing): the sensors start here
         audio = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
@@ -1287,10 +1438,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         Native.motionStop();
         if (padMotion != null) padMotion.pause();
         if (rumble != null) rumble.stopAll();
-        pausedView.setVisibility(View.VISIBLE);
+        if (!pausedByPanel) pausedView.setVisibility(View.VISIBLE);
     }
 
-    private void unpause() {
+    void unpause() {
         if (!paused) return;
         paused = false;
         pausedView.setVisibility(View.GONE);
@@ -1329,9 +1480,26 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         c.hide(android.view.WindowInsets.Type.systemBars());
     }
 
+    // Pocket Dock: the phone's desktop mode on external displays opens the game there as a small free-floating window; the game asks once to fill the screen
+    // (Activity.requestFullscreenMode, Android 14+, for a free-floating window that has focus)
+    private boolean askedFull;
+    private void maximizeOnExternal() {
+        if (askedFull || android.os.Build.VERSION.SDK_INT < 34 || !isInMultiWindowMode()) return;
+        android.view.Display d = getWindow().getDecorView().getDisplay();
+        if (d == null || d.getDisplayId() == android.view.Display.DEFAULT_DISPLAY) return;
+        askedFull = true;
+        try {
+            requestFullscreenMode(FULLSCREEN_MODE_REQUEST_ENTER, new android.os.OutcomeReceiver<Void, Throwable>() {
+                @Override public void onResult(Void r) { android.util.Log.i("nxnative", "external display: full screen"); }
+                @Override public void onError(Throwable e) { android.util.Log.w("nxnative", "external display: full screen refused: " + e); }
+            });
+        } catch (Throwable t) { android.util.Log.w("nxnative", "requestFullscreenMode: " + t); }
+    }
+
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) immersive();   // the bars come back after a dialog, the keyboard or the notification shade
+        if (hasFocus) maximizeOnExternal();
         else combo.reset();   // a dialog or the background: the combination's keys may come up elsewhere
         // Gamepad sticks, triggers and a DualShock's d-pad (hat axes) come as joystick motion events, which Android batches by default and hands over at the window's next
         // frame (Choreographer): up to one display refresh late (16.7 ms at 60 Hz), later when the main thread is busy then. Unbuffered, each reaches onGenericMotionEvent
@@ -1344,7 +1512,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         super.onStart();
         if (!started) return;
         // back from the background: stays suspended (4 before 2, so the host never lets it run in between) until the tap
-        if (stopped && !paused && Prefs.pauseOnReturn(this, titleId()) && !getIntent().getBooleanExtra("no_pause", false)) {
+        if (stopped && !paused && !getIntent().getBooleanExtra("pocketdock", false) && Prefs.pauseOnReturn(this, titleId()) && !getIntent().getBooleanExtra("no_pause", false)) {
             paused = true; Native.lifecycle(4);
             if (!controls.editing()) pausedView.setVisibility(View.VISIBLE);   // the layout editor stays usable; its Done shows Paused (onEditEnd)
         }
@@ -1381,9 +1549,18 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (started) Native.motionRotation(getDisplay().getRotation());
     }
 
-    @Override public void surfaceCreated(SurfaceHolder h) { Native.setSurface(h.getSurface()); }
+    @Override public void surfaceCreated(SurfaceHolder h) {
+        if (onTv()) {
+            android.graphics.Rect f = h.getSurfaceFrame();
+            if (f != null && f.width() > 2560) { h.setFixedSize(2560, Math.max(1, 2560 * f.height() / f.width())); return; }
+        }
+        Native.setSurface(h.getSurface());
+    }
     // The replay letterboxes the game's 16:9 picture into the window (vka_present.c); TouchControls gives the host that rectangle (nxhost_touch_layout) with its own size
-    @Override public void surfaceChanged(SurfaceHolder h, int format, int w, int ht) { Native.setSurface(h.getSurface()); }
+    @Override public void surfaceChanged(SurfaceHolder h, int format, int w, int ht) {
+        if (onTv() && w > 2560) { h.setFixedSize(2560, Math.max(1, 2560 * ht / w)); return; }
+        Native.setSurface(h.getSurface());
+    }
     @Override public void surfaceDestroyed(SurfaceHolder h) { Native.setSurface(null); }
 
     private static boolean gamepad(int source) {
@@ -1425,7 +1602,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     @Override public void onInputDeviceAdded(int id) {
         InputDevice d = InputDevice.getDevice(id);
-        if (order != null && gamepadLike(d)) order.connected(pad(d));
+        if (order != null && gamepadLike(d) && pd == null) order.connected(pad(d));
         deviceAxes.remove(id);
     }
     @Override public void onInputDeviceRemoved(int id) {
@@ -1434,7 +1611,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (order != null) order.removed(id);
         if (pads.remove(id)) controls.setGamepad(!pads.isEmpty());
     }
-    private void padConnected(int id) {
+    void padConnected(int id) {
         if (!pads.add(id)) return;
         controls.setGamepad(true);
         if (rumble != null) rumble.route(id);
@@ -1443,6 +1620,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     @Override public void onInputDeviceChanged(int id) { deviceAxes.remove(id); }
 
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
+        if (pd != null && pd.key(e)) return true;
         if (panel == null) return super.dispatchKeyEvent(e);   // no host for this game (onCreate): only the message is shown
         // A controller opens and closes the in-game panel (PadPanel.Combo: Home, or − and + held; Settings › Controller: in-game panel); while it is open the pad moves
         // through it and the game gets no pad keys. A key the panel took a press of stays the panel's until it comes up
@@ -1450,11 +1628,17 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         boolean down = e.getAction() == KeyEvent.ACTION_DOWN, up = e.getAction() == KeyEvent.ACTION_UP;
         if (gamepad(e.getSource()) || k == KeyEvent.KEYCODE_BUTTON_MODE) {
             int c = combo.key(k, down, e.getRepeatCount(), e.getEventTime());
-            if (c == PadPanel.TOGGLE) { panel.padToggle(); return true; }
+            if (c == PadPanel.TOGGLE) { togglePauseMenu(); return true; }
             if (c == PadPanel.EAT) { if (up) panelKeys.remove(k); return true; }   // the pair's release after it fired (the panel may have taken its press)
             long due = combo.due();
             ui.removeCallbacks(comboHeld);
             if (due >= 0) ui.postAtTime(comboHeld, due);   // the event's time is uptimeMillis
+        }
+        if (pocketPause != null && pocketPause.isOpen() && gamepad(e.getSource())) {
+            boolean took = pocketPause.padKey(e);
+            if (took && down) panelKeys.add(k);
+            if (up) panelKeys.remove(k);
+            return took || super.dispatchKeyEvent(e);
         }
         if (panel.isOpen() && gamepad(e.getSource())) {
             boolean took = panel.padKey(e);
@@ -1499,8 +1683,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     @Override public boolean onGenericMotionEvent(MotionEvent e) {
+        if (pd != null && pd.motion(e)) return true;
+        if (pocketPause != null && pocketPause.isOpen() && (e.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) return pocketPause.padMotion(e);
         if (panel != null && panel.isOpen() && (e.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) return panel.padMotion(e);   // the panel's, never the game's
-        if (!input || panel.isOpen() || paused || (e.getSource() & InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK || e.getAction() != MotionEvent.ACTION_MOVE || e.getDevice() == null)
+        if (!input || (pocketPause != null && pocketPause.isOpen()) || panel.isOpen() || paused || (e.getSource() & InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK || e.getAction() != MotionEvent.ACTION_MOVE || e.getDevice() == null)
             return super.onGenericMotionEvent(e);
         int[] have = axesOf(e.getDevice(), e.getSource());
         for (int i = 0; i < have.length; i++) axisValues[i] = e.getAxisValue(have[i]);
@@ -1513,10 +1699,16 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     /** Back (the phone's button or its edge swipe) opens and closes the in-game panel, which has Stop; while the controller applet's join screen shows, it cancels that */
     @SuppressWarnings("deprecation")
-    @Override public void onBackPressed() { if (panel != null && !panel.isOpen() && CtrlScreen.back()) return; if (panel != null) panel.toggle(); else end(); }
+    @Override public void onBackPressed() { if (panel != null && !panel.isOpen() && CtrlScreen.back()) return; if (pocketPause != null || panel != null) togglePauseMenu(); else end(); }
 
     // For CtrlScreen: the view tree it goes into (under the in-game panel), and whether a gamepad is connected (then the on-screen controls are hidden and cannot join)
     FrameLayout rootView() { return rootView; }
     View panelView() { return panel; }
     boolean gamepadConnected() { return !pads.isEmpty(); }
+    private Typeface pixelFont() { try { return Typeface.createFromAsset(getAssets(), "fonts/fusion-pixel.ttf"); } catch (Exception e) { return null; } }
+    /** Every text under v in the pixel type (once each: a view already in it is left alone, so a layout pass does not start another) */
+    private static void pixelText(View v, Typeface px) {
+        if (v instanceof TextView) { TextView t = (TextView) v; if (t.getTypeface() != px) t.setTypeface(px); }
+        if (v instanceof android.view.ViewGroup) { android.view.ViewGroup g = (android.view.ViewGroup) v; for (int i = 0; i < g.getChildCount(); i++) pixelText(g.getChildAt(i), px); }
+    }
 }

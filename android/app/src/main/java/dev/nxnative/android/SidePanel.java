@@ -55,7 +55,7 @@ final class SidePanel extends FrameLayout {
     private final Runnable repeat = this::repeatTick;
     private View lit;   // the view with the focus frame
     /** GameActivity: the game's held buttons released when the panel opens (releaseGameInput) */
-    Runnable onOpen;
+    Runnable onOpen, onClose;
 
     /** The rows GameActivity adds from its on-screen controls (TouchControls) */
     interface Rows {
@@ -137,6 +137,7 @@ final class SidePanel extends FrameLayout {
         heldDir = stickHeld = PadPanel.NONE;
         removeCallbacks(repeat);
         sheet.animate().translationX(sheet.getLayoutParams().width).setDuration(150).withEndAction(() -> { if (!open) setVisibility(GONE); }).start();
+        if (onClose != null) onClose.run();
     }
 
     /**

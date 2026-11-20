@@ -38,6 +38,11 @@
 // compute's c0 push region there); one block for the graphics stages, one for compute
 #define DMSH_PUSH_BANK 24
 #define DMSH_PUSH_SIZE 0x100             // bytes of a block
+// The push call's word before the offset names a block of the group (from upstream seedds/nxnative): c[24] holds block b at b * DMSH_PUSH_SIZE, and a graphics or compute
+// shader reads block b > 0 through bank 24 + b (the translator maps it there, InstEmitAmpere.cs AStageBlock). PRAGMATA's stage i reads block 1 + i; Cyberpunk 2077 (SDK 20.5.3)
+// reads blocks 1, 6 and 7 from its vertex and pixel shaders ({address, size} entries and 64-bit buffer addresses), so any block 1..7 is taken from any stage
+#define DMSH_PUSH_BLOCKS 8
+#define DMSH_PUSH_BANK_SIZE 0x800        // bytes of the push bank the shaders bind (c[24]: every block, DMSH_PUSH_BLOCKS * DMSH_PUSH_SIZE)
 #define DMSH_C0_POINT_SIZE 0x610         // graphics stages: the largest point size, to which GLSLC clamps a shader-written gl_PointSize (Super Mario Odyssey's point sprites)
 #define DMSH_C0_SAMPLE_TABLE 0x620       // pixel stage: GLSLC's sample position table, one byte per (pixel of the location grid, sample): x and y in 1/16 pixel, low and high nibble
 #define DMSH_C0_SAMPLE_BYTES 16          // bytes of that table
@@ -64,6 +69,8 @@
 #define DMSH_KIND_SAMP_UBO "samp_ubo"    // bindless: the sampler handle is in uniform slot reg at byte off
 #define DMSH_KIND_TEX_C2A "tex_c2a"      // an array of c2 handles the shader indexes at run time: element k = the texture whose c2 word lies at off + 8 k
 #define DMSH_KIND_SAMP_C2A "samp_c2a"    // the same for samplers
+#define DMSH_KIND_IMGBUF_POOL "imgbuf_pool"   // Android: the image-buffer table, indexed by the handle's image ID
+#define DMSH_KIND_IMG_POOL "img_pool"    // Android: the storage-image table, indexed by the handle's image ID (an image handle traced to no slot)
 #define DMSH_KIND_TEX_POOL "tex_pool"    // the game's texture pool, indexed by the handle's texture ID (a handle traced to no slot; dmsh_build.py pool_arrays): elem = the element type
 #define DMSH_KIND_SAMP_POOL "samp_pool"  // the sampler pool, indexed by the handle's sampler ID
 #define DMSH_KIND_BORDER "border"        // the shader's border colour block (dmsh_build.py border_emu): a mask of the samplers to correct, then each one's factors

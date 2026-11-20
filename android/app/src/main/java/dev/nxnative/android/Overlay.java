@@ -107,6 +107,7 @@ final class Overlay {
     private final Runnable readMem = this::readMemory;
     private volatile long rss = -1, memTotal, memAvail;
     private volatile boolean memLow;
+    boolean compact;   // Pocket Dock: one clean line (FPS · temp · battery), matching its other games
 
     Overlay(Context c) { ctx = c; power = c.getSystemService(PowerManager.class); am = c.getSystemService(ActivityManager.class); }
 
@@ -214,6 +215,15 @@ final class Overlay {
 
         // One short item a line, so that the block fits in the black bar right of the game's 16:9 picture on a wide phone and stays off the game's own HUD
         SpannableStringBuilder s = new SpannableStringBuilder();
+        if (compact) {
+            if (fps) s.append(fresh ? String.format(Locale.ROOT, "%.0f fps", rate[0]) : "-- fps");
+            if (bat && batLevel >= 0) {
+                if (s.length() > 0) s.append(" · ");
+                if (!Float.isNaN(batTemp)) s.append(String.format(Locale.ROOT, "%.0f°C · ", batTemp));
+                s.append(batLevel + (charging ? "% ⚡\uFE0E" : "%"));
+            }
+            return s.length() > 0 ? s : null;
+        }
         if (dot) {
             s.append("●");
             s.setSpan(new ForegroundColorSpan(level >= 0 ? DOT[level] : Color.GRAY), s.length() - 1, s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);

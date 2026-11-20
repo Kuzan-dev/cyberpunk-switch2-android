@@ -22,6 +22,10 @@ void guest_thread_init(void) {
     own[0] = calloc(1, TLS_SIZE); own[1] = tlr;
     if (!own[0]) die("guest thread TLS block allocation failed");
     *(void **)(tlr + 0x1f8) = tlr + TLR_SIZE;               // current thread object
+    // The thread pointer at TLR[0x1f0] as well: the SDK's ThreadManagerImplByHorizon constructor (nnosInitialize; Cyberpunk 2077's SDK 20.5.3 sdk+0x150244) and its thread
+    // entry (sdk+0x1506f8) do msr tpidr_el0 from there, as __nnmusl_init_dso leaves it on hardware. Left 0, the main thread's tpidr_el0 became 0 in nnosInitialize and
+    // Cyberpunk's nninitStartup wrote a TLS byte at 0x91 (crash at main+0xb1f0). __nnmusl_init_dso (each module's DT_INIT) replaces both with the real static TLS block later
+    *(void **)(tlr + 0x1f0) = own[0];
     dm_slot_set(tls, own[0]); dm_slot_set(tlr, tlr);
     void **prev = pthread_getspecific(g_keyown); if (prev) own_free(prev);   // re-initialised on the same thread: free the previous set first (the new one is what the slots now point to)
     pthread_setspecific(g_keyown, own);

@@ -52,6 +52,12 @@ namespace Ryujinx.Graphics.Shader
         /// NVN2 (Switch 2) graphics stages: the stage's own constant bank, c[25 + stage index], which holds the buffer entries the game pushes into graphics push block
         /// 1 + stage index; the translator maps it onto that block of c[24] (AStageBlock). -1 for other shaders.
         /// </summary>
+        // Pocket Dock: the Vulkan replay (Android) takes image atomics through a bindless handle the pass cannot resolve (the pool's image array): only Metal needs them resolved
+        bool QueryBindlessImageAtomics()
+        {
+            return false;
+        }
+
         int QueryAmpereStageBank()
         {
             return -1;
@@ -536,6 +542,9 @@ namespace Ryujinx.Graphics.Shader
         /// </summary>
         /// <returns>Maximum amount of textures that the pool may have</returns>
         int QueryTextureArrayLengthFromPool();
+
+        /// <summary>Pocket Dock: the length of the host's storage-image table indexed by image ID (an image handle traced to no slot), 0 when the host has none</summary>
+        int QueryImageArrayLengthFromPool() => 0;
 
         /// <summary>
         /// Queries texture coordinate normalization information.

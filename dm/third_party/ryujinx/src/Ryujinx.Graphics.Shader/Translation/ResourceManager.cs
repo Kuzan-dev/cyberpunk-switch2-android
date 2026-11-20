@@ -23,6 +23,7 @@ namespace Ryujinx.Graphics.Shader.Translation
         private readonly SetBindingPair[] _cbSlotToBindingMap;
         private readonly SetBindingPair[] _sbSlotToBindingMap;
         private uint _sbSlotWritten;
+        private uint _sbSlotBack;   // Pocket Dock: BufferUsageFlags.BackMargin
         private uint _sbSlotBounded;   // nxnative: TranslationFlags.MetalStorageBounds
 
         private readonly Dictionary<int, int> _sbSlots;
@@ -343,6 +344,15 @@ namespace Ryujinx.Graphics.Shader.Translation
             Properties.AddOrUpdateConstantBuffer(new(BufferLayout.Std140, setAndBinding.SetIndex, setAndBinding.Binding, $"{_stagePrefix}_c{slot.ToString(CultureInfo.InvariantCulture)}", type));
 
             return setAndBinding.Binding;
+        }
+
+        // Pocket Dock: the storage buffer of this pushed address is based PushBackMargin bytes before it (GlobalToStorage: read at negative offsets)
+        public void SetStorageBufferBackMargin(int sbCbSlot, int sbCbOffset)
+        {
+            if (TryGetSbSlot((byte)sbCbSlot, (ushort)sbCbOffset, out int slot))
+            {
+                _sbSlotBack |= 1u << slot;
+            }
         }
 
         public bool TryGetStorageBufferBinding(int sbCbSlot, int sbCbOffset, bool write, out int binding)
@@ -810,6 +820,10 @@ namespace Ryujinx.Graphics.Shader.Translation
                 {
                     (int sbCbSlot, int sbCbOffset) = UnpackSbCbInfo(key);
                     BufferUsageFlags flags = (_sbSlotWritten & (1u << slot)) != 0 ? BufferUsageFlags.Write : BufferUsageFlags.None;
+                    if ((_sbSlotBack & (1u << slot)) != 0)
+                    {
+                        flags |= BufferUsageFlags.BackMargin;
+                    }
                     if ((_sbSlotBounded & (1u << slot)) != 0)
                     {
                         flags |= BufferUsageFlags.Bounded;   // nxnative: TranslationFlags.MetalStorageBounds

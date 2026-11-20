@@ -704,7 +704,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             ImageDeclaration declaration = context.Images[texOp.GetTextureSetAndBinding()];
             SpvInstruction image = declaration.Image;
 
-            bool bounded = context.HostCapabilities.MetalImageAtomics;
+            // Pocket Dock: an image of a pool's image array (indexed: a bindless handle) on the Vulkan replay is a plain SPIR-V image atomic (Cyberpunk 2077's video
+            // decoding compute shaders, 39); the guarded form is Metal's, which cannot index its textures
+            bool bounded = context.HostCapabilities.MetalImageAtomics && !(declaration.IsIndexed && context.HostCapabilities.BindlessImageAtomics);
             // CAS is a native texture compare-exchange on Metal (SPIRV-Cross loops
             // atomic_compare_exchange_weak into a strong one), so it takes the same guard.
             if (bounded && ((texOp.Flags & TextureFlags.AtomicBoundsMask) != 0 ||
@@ -740,7 +742,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             {
                 SpvInstruction textureIndex = Src(AggregateType.S32);
 
-                image = context.AccessChain(imagePointerType, image, textureIndex);
+                // Pocket Dock: the array's element is the image (UniformConstant), the texel pointer is taken from it below (spirv-val: "The result pointer
+                // storage class and base pointer storage class in OpAccessChain do not match" with the texel's Image pointer type here)
+                image = context.AccessChain(declaration.ImagePointerType, image, textureIndex);
                 MarkNonUniform(context, image);
             }
 
@@ -1613,7 +1617,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             if (intCoords)
             {
-                image = context.Image(declaration.ImageType, image);
+                image = declaration.IsSeparate && !texOp.IsSeparate ? image : context.Image(declaration.ImageType, image);
             }
 
             SpvInstruction[] operands = operandsList.ToArray();
@@ -1695,7 +1699,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             SamplerDeclaration declaration = context.Samplers[texOp.GetTextureSetAndBinding()];
             SpvInstruction image = GenerateSampledImageLoad(context, texOp, declaration, ref srcIndex);
 
-            image = context.Image(declaration.ImageType, image);
+            image = declaration.IsSeparate && !texOp.IsSeparate ? image : context.Image(declaration.ImageType, image);
 
             SpvInstruction result = context.ImageQuerySamples(context.TypeS32(), image);
 
@@ -1711,7 +1715,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             SamplerDeclaration declaration = context.Samplers[texOp.GetTextureSetAndBinding()];
             SpvInstruction image = GenerateSampledImageLoad(context, texOp, declaration, ref srcIndex);
 
-            image = context.Image(declaration.ImageType, image);
+            image = declaration.IsSeparate && !texOp.IsSeparate ? image : context.Image(declaration.ImageType, image);
 
             if (texOp.Index == 3)
             {
@@ -2495,7 +2499,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             }
             else
             {
-                image = context.Load(declaration.SampledImageType, image);
+                // Pocket Dock: a separate image used without a sampler (a size query, a fetch) is loaded as the image it is: loaded as a sampled image, spirv-val
+                // refused it ("OpLoad Result Type does not match Pointer"), 778 of Cyberpunk 2077's shaders
+                image = context.Load(declaration.IsSeparate ? declaration.ImageType : declaration.SampledImageType, image);
                 if (imageIndexed)
                 {
                     MarkNonUniform(context, image);

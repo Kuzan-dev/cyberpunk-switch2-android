@@ -1,0 +1,52 @@
+# Cyberpunk 2077: Ultimate Edition for Nintendo Switch 2 (update v393216, standalone). In bring-up: see README.md
+# REDengine 4 (CD PROJEKT RED), SDK 20.5.3 built for the Switch 2 (Ounce), NVN2 with DLSS (subsdk0: CUDA / NvRm, subsdk1: NGX, neither imported by main). Wwise audio.
+# The RomFS: REDengine archives (archive/emporium/*.archive, 'RDAR', 65 GB) and the shader caches engine/shaderemporium_final.cache and staticshaderemporium_final.cache
+# (footer 'RDHS': records of a header, the NVN2 code area and its control section; shader_split.py red_shaders)
+# ---- Identity ----
+title_id	0400DDB020648000
+program_id	0400DDB020648000
+name	Cyberpunk 2077: Ultimate Edition
+# ---- App ----
+ipa	Cyberpunk2077.ipa
+app_category	public.app-category.role-playing-games
+pad_layout	full
+# ---- Versions ----
+build	v393216	v393216	main=5a8454fd8aafc9c9b99500f1ac16040b	subsdk0=0024fe8a125e18885af31933a10b983d	subsdk1=e59d947874f29a5392897936c7f196ba	sdk=9991a23dba542324e4c5473e4fb07f15
+package	v393216
+shader_versions	v393216
+# ---- Graphics ----
+# Android: the game's DLSS (NVN2) runs on vka's stand-in upscaler (vka_dlss.c)
+dlss_standin	1
+# Pocket Dock: FP32 adds / muls are translated NoContraction (the guest GPU never fused them): fused on Turnip, the deferred lighting's ambient term burnt the frame white (2026-11-19)
+shader_xlate_reduced	0
+# Pocket Dock: the stand-in multiplies the scene by this (DM_VK_DLSS_GAIN overrides); 8 matches the Switch 2 reference at night (2026-11-20; 32 burnt, 1 too dark)
+dlss_gain	6
+# ---- Files ----
+# main imports nothing from subsdk0 (CUDA / NvRm) or subsdk1 (NGX) that the host does not supply (dm/games/profile_guess.py modules)
+modules	main sdk
+romfs_marker	engine/shaderemporium_final.cache
+zip_store	.archive
+# ---- Memory ----
+# The Switch 2's 9 GB. The NPDM declares 64 MB of system resource, so virtual address memory is on, and main never sets a heap (as Star Fox's)
+# Address space: REDengine reserves 1 + 2 + 8 + 0.5 + 1 GB in nninitStartup, then 4 GB more (16 GB of alias region gave "Out of Memory! Failed to allocate 4294967296 bytes", main+0x13c88), and keeps reserving 4 GB blocks in nnMain: the 64 GB alias region of a 39-bit Horizon address space (Mesosphere), address space only
+mem_reserve	0x1150000000
+mem_alias	0x1000000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x4000000
+# ---- Shader split ----
+shader_groups	/engine/=shader
+shader_note	Cyberpunk 2077 shaders
+# Pocket Dock (2026-11-18, Adreno 840, OnePlus 15): with Qualcomm 5bf0b7317d the image-buffer table (imgbuf_pool) hangs the GPU at the intro (read faults), Turnip 38 renders and plays
+# (title, menus, intro, gameplay): see ~/Documentos/Cyberpunk prueba/PROGRESO.md
+recommend	driver.id=8	driver=18
+# Pocket Dock: the DLSS stand-in raises the dark end of the scene (DM_VK_DLSS_LIFT): L' = (L)^0.7; a stopgap for the missing ambient light (probe GI, open), 2026-11-20
+dlss_lift	0.7
+# Pocket Dock: pixel shaders whose float outputs store 0 for NaN / infinite components (DM_VK_FS_FINITE): every pass DM_VK_NANSCAN found writing them (sky GI, fog, light,
+# bloom chain); an infinity in the bloom veiled the whole day picture white and the sky came out black (2026-11-20)
+fs_finite	b50a01ccb8b8f042,2c324be93b4e2c29,e2ee2d9d120d99bc,dabc51b5d6f4fb63,5dac7b6bc1e6e45a,fe63de81af690743,5cb391d343761de9,697d69aa44b2ad32,c958bd156e2632dc,16503584ad1e68db,2f08c76f6c3ced61,53c8ba46ed9e6078,c746b86a7c430b3c
+# Pocket Dock: the tonemap's bloom weight c9[0].xyz (e6033950, binding 261) times the stand-in's gain, so lamps and neons keep their glow against the lifted scene (DM_VK_BLOOM_SCALE), 2026-11-20
+# (off 2026-11-20 04:55: ×2-×6 veils the day picture white, 143-195 against 68; mechanism kept: DM_VK_BLOOM_SCALE=e6033950bfef58e9:261:0:7[:factor])
+#bloom_scale	e6033950bfef58e9:261:0:7
+# Pocket Dock: the fog 53c8 also capped at 1000 (DM_VK_FS_CLAMP): it wrote >5000 over ~15 % of the screen for a frame when the camera moved fast (a jump), a white-purple bloom flash, 2026-11-20
+fs_clamp	53c8ba46ed9e6078:1000

@@ -256,6 +256,7 @@ static pfb_twin *g_tw; static size_t g_ntw, g_twcap; static pthread_mutex_t g_tw
 static _Atomic uint64_t g_pfb_mods, g_pfb_sites, g_pfb_early, g_pfb_blind;
 static VkResult VKAPI_CALL csm_pfb(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *m) {
     unsigned fl = vka_tex_pfb_flags();
+    vka_spv_int_fetch_on = VKA_ENV("DM_VK_INT_FETCH", 1); vka_spv_int_gather_on = VKA_ENV("DM_VK_INT_GATHER", 0); vka_spv_int_store_on = VKA_ENV("DM_VK_INT_STORE", 1);
     if (!fl || !ci || !ci->pCode || ci->codeSize < 20) return g_csm_next(d, ci, a, m);
     size_t on = 0; int sites = 0, kind = 0; char err[200] = "";
     uint32_t *o = vka_spv_pool_fb(ci->pCode, ci->codeSize / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, fl, DMSH_VK_SPEC_ALPHA_FUNC, &on, &sites, &kind, err, sizeof err);
@@ -263,6 +264,7 @@ static VkResult VKAPI_CALL csm_pfb(VkDevice d, const VkShaderModuleCreateInfo *c
         if (err[0]) { uint64_t n = atomic_fetch_add(&g_pfb_blind, 1); if (n < 8) VRED("texture pool reads: a module's pool reads report nothing (%s): a texture it alone reads through the pool is not made", err); }
         return g_csm_next(d, ci, a, m);
     }
+    if (vka_spv_int_store_last) { static _Atomic int nl; if (atomic_fetch_add(&nl, 1) < 16) VLOG("int store: %d integer texel writes through the image table made through a uint alias (DM_VK_INT_STORE)", vka_spv_int_store_last); }
     VkShaderModuleCreateInfo c2 = *ci; c2.codeSize = on * 4; c2.pCode = o;
     VkResult r = g_csm_next(d, &c2, a, m);
     free(o);
@@ -417,8 +419,67 @@ static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_
 }
 // A library module's words. With the mesh draws drawn through compute (V.memu, vka_memu.c), a pixel shader of per-primitive inputs is only ever drawn behind the generated
 // vertex shader: every module of it is made from its words with those inputs flat (vka_memu_fs_flat), so the variants and retypes made from them are too
+// (Pocket Dock) DM_VK_FS_FINITE=<pixel shader key>[,…] (Android, restart; default the profile's fs_finite, game.tsv; `0` none): those pixel shaders' float outputs
+// store 0 for a NaN or infinite component (vka_spv_finite_out). Cyberpunk 2077: an infinity its sky GI / fog draws write in the first frame of some runs stays in a
+// history and burns the picture white for good
+#ifndef DM_GAME_FS_FINITE
+#define DM_GAME_FS_FINITE ""
+#endif
+static int fs_finite(uint64_t key) {
+    static int n = -1; static uint64_t k[32];
+    if (n < 0) { const char *e = getenv("DM_VK_FS_FINITE"); if (!e) e = DM_GAME_FS_FINITE; int c = 0;
+        for (const char *q = e; *q && c < 32;) { char *x; unsigned long long v = strtoull(q, &x, 16); if (x == q) break; if (v) k[c++] = v; q = *x == ',' ? x + 1 : x; }
+        if (c) VLOG("finite outputs: %d pixel shader(s) store 0 for NaN / infinite components (DM_VK_FS_FINITE, first %016llx)", c, (unsigned long long)k[0]);
+        n = c; }
+    for (int i = 0; i < n; i++) if (k[i] == key) return 1;
+    return 0;
+}
+// (Pocket Dock) DM_VK_FS_CLAMP=<pixel shader key>:<max>[,…] (Android, restart; default the profile's fs_clamp): those of the fs_finite shaders also cap each output
+// component at max. Cyberpunk 2077's fog 53c8ba46ed9e6078 writes values over 5000 on ~15 % of the screen for a frame when the camera moves fast (a jump): the bloom
+// spread them into a white-purple flash
+#ifndef DM_GAME_FS_CLAMP
+#define DM_GAME_FS_CLAMP ""
+#endif
+static float fs_clamp(uint64_t key) {
+    static int n = -1; static uint64_t k[16]; static float mxs[16];
+    if (n < 0) { const char *e = getenv("DM_VK_FS_CLAMP"); if (!e) e = DM_GAME_FS_CLAMP; int c = 0;
+        for (const char *q = e; *q && c < 16;) { char *x; unsigned long long v = strtoull(q, &x, 16); if (x == q || *x != ':') break; float m = strtof(x + 1, &x); if (v && m > 0) { k[c] = v; mxs[c++] = m; } q = *x == ',' ? x + 1 : x; if (!*x) break; }
+        if (c) VLOG("finite outputs: %d pixel shader(s) also capped (DM_VK_FS_CLAMP, first %016llx at %g)", c, (unsigned long long)k[0], mxs[0]);
+        n = c; }
+    for (int i = 0; i < n; i++) if (k[i] == key) return mxs[i];
+    return 0;
+}
+// (Pocket Dock) DM_VK_BLOOM_SCALE=<pixel shader key>:<binding>:<vec4>:<component mask hex> (Android, restart; default the profile's bloom_scale; `0` none): that shader's
+// loads of those uniform components are multiplied by the DLSS stand-in's gain (DM_VK_DLSS_GAIN, profile dlss_gain), read when the module is made (vka_spv_ub_scale).
+// Cyberpunk 2077: the tonemap's bloom weight c9[0].xyz, so the bloom keeps its weight against the scene the stand-in lifted
+#ifndef DM_GAME_BLOOM_SCALE
+#define DM_GAME_BLOOM_SCALE ""
+#endif
+#ifndef DM_GAME_DLSS_GAIN
+#define DM_GAME_DLSS_GAIN 1.0f
+#endif
+static float g_ub_factor;   // (an explicit factor after the mask: used instead of the stand-in's gain)
+static int ub_scale(uint64_t key, uint32_t *bind, uint32_t *vec, uint32_t *mask) {
+    static int ok = -1; static uint64_t k; static uint32_t b, v, mk;
+    if (ok < 0) { const char *e = getenv("DM_VK_BLOOM_SCALE"); if (!e) e = DM_GAME_BLOOM_SCALE; unsigned long long kk = 0; unsigned bb = 0, vv = 0, mm = 0; float ff = 0;
+        int got = sscanf(e, "%llx:%u:%u:%x:%f", &kk, &bb, &vv, &mm, &ff);
+        ok = got >= 4 && kk; k = kk; b = bb; v = vv; mk = mm; g_ub_factor = got == 5 ? ff : 0;
+        if (ok) VLOG("bloom scale: pixel shader %016llx binding %u [0][%u] mask %x times the stand-in's gain (DM_VK_BLOOM_SCALE)", (unsigned long long)k, b, v, mk); }
+    if (!ok || key != k) return 0;
+    *bind = b; *vec = v; *mask = mk; return 1;
+}
 static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, size_t *nb, char *err, size_t errn) {
     uint32_t *w = vka_shlib_spirv(L, m, nb, err, errn);
+    if (w && e && e->stage == DMSH_VK_STAGE_FS && fs_finite(e->key)) {
+        size_t on = 0; int nf = 0; uint32_t *o = vka_spv_finite_out(w, *nb / 4, fs_clamp(e->key), &on, &nf);
+        if (o) { free(w); w = o; *nb = on * 4; static _Atomic int nl; if (atomic_fetch_add(&nl, 1) < 16) VLOG("finite outputs: pixel shader %016llx variant %u: %d stores", (unsigned long long)e->key, m->variant, nf); }
+    }
+    uint32_t ub_b, ub_v, ub_m;
+    if (w && e && e->stage == DMSH_VK_STAGE_FS && ub_scale(e->key, &ub_b, &ub_v, &ub_m)) {
+        float g = g_ub_factor > 0 ? g_ub_factor : VKA_ENVF("DM_VK_DLSS_GAIN", DM_GAME_DLSS_GAIN); if (!(g > 0)) g = 1;
+        size_t on = 0; int nf = 0; uint32_t *o = g != 1 ? vka_spv_ub_scale(w, *nb / 4, ub_b, ub_v, ub_m, g, &on, &nf) : NULL;
+        if (o) { free(w); w = o; *nb = on * 4; VLOG("bloom scale: pixel shader %016llx variant %u: %d loads times %g", (unsigned long long)e->key, m->variant, nf, g); }
+    }
     if (w && V.memu && e && e->stage == DMSH_VK_STAGE_FS && (e->flags & DMSH_VK_F_MESH_PRIM)) {
         size_t on = 0; char e2[160]; uint32_t *o = vka_memu_fs_flat(w, *nb / 4, &on, e2, sizeof e2);
         if (o) { free(w); w = o; *nb = on * 4; }
@@ -457,13 +518,39 @@ VkShaderModule vka_shader_inst_module(vka_shader *s, uint32_t binding, uint32_t 
 // A pixel shader drawn behind another mesh module than its own (vka_draw.c mesh_cut's depth draw): its base module with the inputs moved or made constant by map
 // (vka_spv_input_remap), as a shader of its own (another key, so neither the pipeline table nor the prewarm list takes it for the library's shader). Made once per
 // (shader, map); NULL when the rewrite refuses it (logged)
+// Pocket Dock: the user (non built-in) input and output locations of a shader's base module, read once from its SPIR-V. A pixel shader that reads a location its vertex shader
+// does not write links on Turnip but Qualcomm's driver refuses the pipeline (-13: Cyberpunk 2077's character models, no shader pair table to pad the vertex outputs); vka_draw.c
+// then draws it with those inputs made (0, 0, 0, 1) (vka_shader_remap), what Maxwell reads for an attribute no earlier stage writes
+void vka_shader_io(vka_shader *s, uint32_t *in, uint32_t *out) {
+    *in = *out = 0;
+    if (!s) return;
+    if (__atomic_load_n(&s->io_done, __ATOMIC_ACQUIRE)) { *in = s->io_in; *out = s->io_out; return; }
+    char err[128]; size_t nb = 0; const dmsh_vk_module *m = s->lib && s->e ? vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_BASE) : NULL;
+    uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, sizeof err) : NULL; uint32_t ii = 0, oo = 0;
+    if (w && nb >= 20 && w[0] == 0x07230203) {
+        size_t nw = nb / 4; uint32_t bound = w[3];
+        int32_t *loc = malloc(bound * 4); uint8_t *bi = calloc(bound, 1);
+        if (loc && bi) {
+            memset(loc, 0xff, bound * 4);
+            for (size_t i = 5; i < nw;) { uint32_t op = w[i] & 0xffff, len = w[i] >> 16; if (!len || i + len > nw) break;
+                if (op == 71 && len >= 4 && w[i + 1] < bound) { if (w[i + 2] == 30) loc[w[i + 1]] = (int32_t)w[i + 3]; else if (w[i + 2] == 11) bi[w[i + 1]] = 1; }
+                else if (op == 59 && len >= 4 && w[i + 2] < bound && loc[w[i + 2]] >= 0 && loc[w[i + 2]] < 32 && !bi[w[i + 2]]) {
+                    if (w[i + 3] == 1) ii |= 1u << loc[w[i + 2]]; else if (w[i + 3] == 3) oo |= 1u << loc[w[i + 2]]; }
+                i += len; }
+        }
+        free(loc); free(bi);
+    }
+    free(w);
+    s->io_in = ii; s->io_out = oo; __atomic_store_n(&s->io_done, 1, __ATOMIC_RELEASE);
+    *in = ii; *out = oo;
+}
 vka_shader *vka_shader_remap(vka_shader *s, uint64_t map) {
-    static struct { vka_shader *s, *v; uint64_t map; } cache[32]; static int ncache; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    enum { NC = 512 }; static struct { vka_shader *s, *v; uint64_t map; } cache[NC]; static int ncache; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;   // (Pocket Dock: 512, the vertex → pixel varying match uses it too)
     if (!s || s->e->stage != DMSH_VK_STAGE_FS) return NULL;
     pthread_mutex_lock(&mu);
     for (int i = 0; i < ncache; i++) if (cache[i].s == s && cache[i].map == map) { vka_shader *v = cache[i].v; pthread_mutex_unlock(&mu); return v; }
     vka_shader *v = NULL; char err[256] = ""; uint32_t mv = 0, cs = 0;
-    const dmsh_vk_module *m = ncache < 32 ? vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_BASE) : NULL;
+    const dmsh_vk_module *m = ncache < NC ? vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_BASE) : NULL;
     size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, sizeof err) : NULL;
     if (w && (s->e->flags & DMSH_VK_F_SUBGROUP)) single_lane(s->key, s->e->stage, &w, &nb);
     size_t on = 0; uint32_t *o = w ? vka_spv_input_remap(w, nb / 4, map, &on, &mv, &cs, err, sizeof err) : NULL;
@@ -479,9 +566,9 @@ vka_shader *vka_shader_remap(vka_shader *s, uint64_t map) {
         VLOG("pixel shader %016llx for another mesh module: inputs at locations %#x moved, at %#x made (0, 0, 0, 1) (map %016llx)", (unsigned long long)s->key, mv, cs, (unsigned long long)map);
     } else {
         if (mod) vk.vkDestroyShaderModule(V.dev, mod, NULL);
-        VRED("pixel shader %016llx: its inputs not moved for another mesh module (map %016llx): %s", (unsigned long long)s->key, (unsigned long long)map, err[0] ? err : ncache >= 32 ? "too many such shaders" : "nothing to move");
+        VRED("pixel shader %016llx: its inputs not moved for another mesh module (map %016llx): %s", (unsigned long long)s->key, (unsigned long long)map, err[0] ? err : ncache >= NC ? "too many such shaders" : "nothing to move");
     }
-    if (ncache < 32) { cache[ncache].s = s; cache[ncache].map = map; cache[ncache++].v = v; }
+    if (ncache < NC) { cache[ncache].s = s; cache[ncache].map = map; cache[ncache++].v = v; }
     pthread_mutex_unlock(&mu);
     return v;
 }

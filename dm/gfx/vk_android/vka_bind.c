@@ -1,6 +1,7 @@
 // The binding walker (vka_bind.h): nvn_mtl.m encode_args' sources for each binding kind, written once for the Vulkan replay and its Mac test
 #include "vka_bind.h"
 #include <stdarg.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -18,6 +19,14 @@ uint64_t vka_c2_handle(const vka_bstate *s, int st, unsigned b) {
 }
 static uint64_t ubo_word(const vka_bstate *s, int st, int reg, unsigned off, unsigned n, vka_read_fn rd, void *ctx) {
     uint64_t v = 0;
+    // A slot past the uniform ones that is an NVN2 push bank (c[24 + b] = slot 21 + b, block b at b * DMSH_PUSH_SIZE of the pushed bytes): Cyberpunk 2077 keeps the address
+    // of its texture handle records in c[24] + 0x18 (a storage buffer read by sbuf_ubo), so the address comes from the pushed constants, not from a uniform buffer
+    if (reg >= DMSH_PUSH_BANK - 3 && reg < DMSH_PUSH_BANK - 3 + DMSH_PUSH_BLOCKS && st >= 0 && st < VKA_NSTAGE) {
+        unsigned at = (unsigned)(reg - (DMSH_PUSH_BANK - 3)) * DMSH_PUSH_SIZE + off;
+        if (n > 8 || at + n > DMSH_PUSH_BANK_SIZE) return 0;
+        memcpy(&v, s->push[st == 5] + at, n);
+        return v;
+    }
     if (reg < 0 || reg >= 16 || !s->ubo[st][reg].addr || !rd) return 0;
     if (s->ubo[st][reg].size && off + n > s->ubo[st][reg].size) return 0;
     if (!rd(ctx, s->ubo[st][reg].addr + off, &v, n)) return 0;
@@ -75,7 +84,13 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
                 break; }
             case DMSH_VK_KIND_SBUF_UBO: {
                 uint64_t a = noslot ? 0 : ubo_word(s, st, reg, b->off, 8, rd, ctx);
+                int texid = !noslot && reg == 21 && b->off == 0x700 && (b->flags & DMSH_VK_BF_BACK256) && (getenv("DM_VK_TEXID_TABLE") && getenv("DM_VK_TEXID_TABLE")[0] == '1');   // (off by default: the game pushes it, block 7 offset 0)
+                if (texid) { r.what = VKA_R_TEXID_TABLE; r.size = 0; break; }   // (whatever the bank holds there: the game never pushes it)
                 if (a) { r.what = VKA_R_BUF; r.addr = a; r.size = 0; }   // the size is not known: to the end of the chunk
+                // (Pocket Dock) the push bank's word at 0x700, which the game never pushes: on NVN2 the driver keeps there the address of a table of 8-byte handles by
+                // texture ID, through which material shaders read every texture (s[c24 + 0x700 + id * 8], ORed with the sampler bits). Unset here, the binding was
+                // nothing, every material texture read handle 0, and Cyberpunk 2077's G-buffer albedo came out black but for its unlit neon signs
+                else if (!noslot && reg == 21 && b->off == 0x700 && (b->flags & DMSH_VK_BF_BACK256) && !(getenv("DM_VK_TEXID_TABLE") && getenv("DM_VK_TEXID_TABLE")[0] == '0')) { r.what = VKA_R_TEXID_TABLE; r.size = 0; }
                 break; }
             case DMSH_VK_KIND_TEX: case DMSH_VK_KIND_TEX_UBO: case DMSH_VK_KIND_TEX_C2A: {
                 int tid = b->kind == DMSH_VK_KIND_TEX_UBO ? (noslot ? 0 : ubo_tex_id(s, (uint32_t)ubo_word(s, st, reg, b->off + ubo_elem(b, k), 4, rd, ctx)))
@@ -109,6 +124,7 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
             default: return refuse(why, whyn, "binding %u: kind %u", b->binding, b->kind);
             }
             if (r.what == VKA_R_BUF && r.desc == 7 /* VK_DESCRIPTOR_TYPE_STORAGE_BUFFER */) {
+                if (b->flags & DMSH_VK_BF_BACK256) { r.addr -= 256; if (r.size) r.size += 256; }   // (Pocket Dock: the shader's base is 256 bytes before a pushed address)
                 if (ssbo_align) { uint64_t d = r.addr & (ssbo_align - 1); r.addr -= d; if (r.size) r.size += d; }   // the shader adds the difference back
                 else if (dev_align && (r.addr & (dev_align - 1)))
                     return refuse(why, whyn, "storage buffer (binding %u, slot %d) at %#llx is not %llu-byte aligned (a library built before ssbo_align)", b->binding, reg, (unsigned long long)r.addr, (unsigned long long)dev_align);
@@ -136,9 +152,9 @@ static void c0_sample_rows(uint8_t *d, uint32_t samples) {
     memcpy(d + DMSH_C0_SAMPLE_TABLE, pos[l], DMSH_C0_SAMPLE_BYTES); memcpy(d + DMSH_C0_SAMPLE_INFO, info, sizeof info);
 }
 
-size_t vka_drv_size(int bank) { return bank == DMSH_PUSH_BANK ? DMSH_PUSH_SIZE : DMSH_DRV_SIZE; }
+size_t vka_drv_size(int bank) { return bank == DMSH_PUSH_BANK ? DMSH_PUSH_BANK_SIZE : DMSH_DRV_SIZE; }
 void vka_drv_fill(const vka_bstate *s, int st, int bank, int pool, uint8_t *d) {
-    if (bank == DMSH_PUSH_BANK) { memcpy(d, s->push[st == 5], DMSH_PUSH_SIZE); return; }
+    if (bank == DMSH_PUSH_BANK) { memcpy(d, s->push[st == 5], DMSH_PUSH_BANK_SIZE); return; }
     memset(d, 0, DMSH_DRV_SIZE);
     if (bank == 0) {
         int base = c0_ssbo_base(st);

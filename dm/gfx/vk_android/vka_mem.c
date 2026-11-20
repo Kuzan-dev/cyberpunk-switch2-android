@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <stdarg.h>
@@ -49,7 +50,8 @@ typedef struct { uintptr_t lo, hi; VkDeviceMemory mem; VkBuffer buf; VkDeviceAdd
 static seg_t *g_sg; static int g_nsg, g_sgcap;   // sorted by lo, disjoint
 // Bumped (under g_rw for writing) whenever a segment comes or goes: the replay's per-thread lookup cache (vka_addr, vka_addr_run) holds while it stands
 static _Atomic uint64_t g_sg_gen = 1;
-uint64_t vka_mem_gen(void) { return atomic_load_explicit(&g_sg_gen, memory_order_acquire); }   // (vka_draw.c gmem_map: the table is kept while it stands)
+uint64_t nvn_sparse_gen(void);   // hle_nvn.c: bumped per mapping of a sparse virtual pool, whose runs join the raw global memory table (vka_mem_chunks)
+uint64_t vka_mem_gen(void) { return atomic_load_explicit(&g_sg_gen, memory_order_acquire) ^ (nvn_sparse_gen() << 40); }   // (vka_draw.c gmem_map: the table is kept while it stands)
 static pthread_rwlock_t g_rw = PTHREAD_RWLOCK_INITIALIZER;
 static pthread_mutex_t g_pl = PTHREAD_MUTEX_INITIALIZER;   // table changes and placements, one at a time (see Locks above)
 static int lock_whole(void) { static int v = -1; if (v < 0) { v = VKA_ENV("DM_VK_MEM_LOCK_WHOLE", 0) != 0; if (v) VLOG("DM_VK_MEM_LOCK_WHOLE=1: placements hold the segment table's write lock (lookups wait for them)"); } return v; }
@@ -802,9 +804,17 @@ static const seg_t *lookup(uintptr_t a, seg_t *tmp) {   // the segment holding a
     pthread_rwlock_unlock(&g_rw);
     return r;
 }
+int nvn_sparse_resolve(uint64_t a, uint64_t n, uint64_t *phys);   // hle_nvn.c
+uint64_t nvn_sparse_contig(uint64_t a, uint64_t max, uint64_t *phys);
 int vka_addr(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off, VkDeviceAddress *bda) {
     seg_t tmp; const seg_t *g = lookup((uintptr_t)addr, &tmp);
     int ok = g && addr + len <= g->hi;
+    // Pocket Dock: an address of a sparse virtual pool is the physical pool's memory behind it (Android does not alias the pages: hle_nvn.c nvn_sparse_resolve)
+    uint64_t ph;
+    if (!ok && nvn_sparse_resolve(addr, len ? len : 1, &ph)) {
+        mtl_pool_need((const void *)(uintptr_t)ph, len, "a sparse virtual pool's physical pages");
+        g = lookup((uintptr_t)ph, &tmp); addr = ph; ok = g && addr + len <= g->hi;
+    }
     if (ok) { if (buf) *buf = g->buf; if (off) *off = addr - g->lo; if (bda) *bda = g->bda ? g->bda + (addr - g->lo) : 0; }
     return ok;
 }
@@ -820,13 +830,36 @@ void vka_mem_describe(uint64_t addr, char *out, size_t n) {
 }
 uint64_t vka_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
     seg_t tmp; const seg_t *g = lookup((uintptr_t)addr, &tmp); uint64_t n = 0;
-    if (g) { n = g->hi - addr; if (n > len) n = len; *buf = g->buf; *off = addr - g->lo; }
+    uint64_t ph, cont = 0;   // (Pocket Dock: a sparse virtual pool's address, as in vka_addr: only as far as its physical pages go on consecutively, nvn_sparse_contig)
+    if (!g) {
+        if (VKA_ENV("DM_VK_SPARSE_CONTIG", 1)) cont = nvn_sparse_contig(addr, !len ? 1 : len > (64u << 20) ? 64u << 20 : len, &ph);   // (the page walk bounded)
+        else if (nvn_sparse_resolve(addr, 1, &ph)) cont = UINT64_MAX;   // (as before: the physical memory after the first page)
+        if (cont) {
+            uint64_t need = cont < len ? cont : len; if (need > (32u << 20)) need = 32u << 20; if (!need) need = 1;
+            mtl_pool_need((const void *)(uintptr_t)ph, need, "a sparse virtual pool's physical pages"); g = lookup((uintptr_t)ph, &tmp); if (g) addr = ph;
+        }
+    }
+    if (g) { n = g->hi - addr; if (n > len) n = len; if (cont && n > cont) n = cont; *buf = g->buf; *off = addr - g->lo; }
     return n;
 }
 
 // Raw global memory's sink (dmsh_abi.h DMSH_GMEM_MAP_*, entry 0's words 6 and 7; vk_android_spv.py gmem_sink): the device address of a buffer of its own that the library's
 // branchless helpers load from and store to when an address lies in no pool, so such an access touches no guest memory (the translator's helpers skipped it in a branch).
 // The buffer is 16 KiB, the sink the 8 KiB-aligned address in it. Made once; 0 without buffer device addresses or when it could not be made (logged)
+// (Pocket Dock) the sink's buffer and, host visible, its mapping: DM_VK_GMEM_SINK_LOG (live) logs how much of it holds non-zero words (stores that missed every
+// pool land there and loads that miss read them back), DM_VK_GMEM_SINK_CLEAR (live, 1) fills it with zeros at the start of each submission (vka_exec.c)
+static VkBuffer g_sink_buf; static uint32_t *g_sink_map; static VkDeviceSize g_sink_size;
+void vka_mem_sink_clear(VkCommandBuffer cb) {
+    if (!g_sink_buf || !VKA_ENV("DM_VK_GMEM_SINK_CLEAR", 0)) return;
+    vka_barrier(cb);   // after the earlier submissions' accesses to it
+    vk.vkCmdFillBuffer(cb, g_sink_buf, 0, VK_WHOLE_SIZE, 0);
+}
+void vka_mem_sink_log(void) {
+    if (!g_sink_map || !VKA_ENV("DM_VK_GMEM_SINK_LOG", 0)) return;
+    size_t n = g_sink_size / 4, nz = 0, first = n; uint32_t big = 0; float fmax = 0;
+    for (size_t i = 0; i < n; i++) { uint32_t v = g_sink_map[i]; if (!v) continue; nz++; if (first == n) first = i; float f; memcpy(&f, &v, 4); if (f == f && fabsf(f) > fmax) fmax = fabsf(f); if (v > big) big = v; }
+    VLOG("raw global memory sink: %zu of %zu words non-zero (first at word %zu), largest float %g, largest word %08x (DM_VK_GMEM_SINK_CLEAR %d)", nz, n, first == n ? 0 : first, fmax, big, VKA_ENV("DM_VK_GMEM_SINK_CLEAR", 0));
+}
 uint64_t vka_mem_sink(void) {
     static uint64_t bda; static int tried;
     if (tried || !V.bda) return bda;
@@ -835,24 +868,60 @@ uint64_t vka_mem_sink(void) {
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 2 * VKA_GMEM_SINK_ALIGN, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT};
     if (vk.vkCreateBuffer(V.dev, &bi, NULL, &b)) { VRED("raw global memory sink: vkCreateBuffer failed"); return 0; }
     vk.vkGetBufferMemoryRequirements(V.dev, b, &mr);
-    uint32_t t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    const char *fe = getenv("DM_VK_GMEM_SINK_FILL");   // (Pocket Dock diagnostic, read once: =<hex word> fills the sink, so loads that land there show up)
+    uint32_t t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);   // (Pocket Dock: always host visible, 16 KiB: DM_VK_GMEM_SINK_LOG reads it)
     if (t == UINT32_MAX) t = vka_mem_type(mr.memoryTypeBits, 0, 0);
     VkMemoryAllocateFlagsInfo af = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &af, .allocationSize = mr.size, .memoryTypeIndex = t};
     if (t == UINT32_MAX || vk.vkAllocateMemory(V.dev, &ai, NULL, &mem)) { VRED("raw global memory sink: no memory"); vk.vkDestroyBuffer(V.dev, b, NULL); return 0; }
     vk.vkBindBufferMemory(V.dev, b, mem, 0);
+    { void *mp = NULL; if (!vk.vkMapMemory(V.dev, mem, 0, mr.size, 0, &mp) && mp) { g_sink_map = mp; g_sink_size = mr.size; memset(mp, 0, mr.size); } g_sink_buf = b; }
+    if (fe && *fe) { void *mp = g_sink_map; if (mp) { uint32_t v = (uint32_t)strtoul(fe, NULL, 16); for (VkDeviceSize i = 0; i < mr.size / 4; i++) ((uint32_t *)mp)[i] = v; VLOG("raw global memory sink: filled with %08x (DM_VK_GMEM_SINK_FILL)", v); } }
     VkBufferDeviceAddressInfo bdi = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = b};
     bda = vka_gmem_sink_at(vk.vkGetBufferDeviceAddress(V.dev, &bdi));   // 8 KiB aligned inside the buffer: its low word never reads as a hint (vka_gmem.h)
     return bda;   // (kept for the process's life)
 }
 
 // The placed segments in address order (raw global memory's table, vka_draw.c gmem_map): at most max, the count returned
+// Pocket Dock: the runs of sparse virtual pools (hle_nvn.c nvn_sparse_runs), as chunks whose device address is that of the physical pages behind them
+void nvn_sparse_runs(void (*fn)(void *, uint64_t, uint64_t, uint64_t), void *arg);
+typedef struct { uint64_t *lo, *hi, *bda; int n, max, lost; uint64_t need_ph[32], need_n[32]; int nneed; } vrun_acc;   // need_*: physical runs to place (Pocket Dock)
+static void vrun_add(void *p, uint64_t vlo, uint64_t vhi, uint64_t ph) {   // caller holds g_rw (read): split at the physical segments' ends
+    vrun_acc *a = p;
+    while (vlo < vhi) {
+        int i = sg_find((uintptr_t)ph);
+        if (i < 0 || ph >= g_sg[i].hi || !g_sg[i].bda) { a->lost++; if (a->nneed < 32) { a->need_ph[a->nneed] = ph; a->need_n[a->nneed] = vhi - vlo; a->nneed++; } return; }   // (not placed yet: placed after the lock is let go (vka_mem_chunks), the next table has it)
+        uint64_t n = g_sg[i].hi - ph; if (n > vhi - vlo) n = vhi - vlo;
+        if (a->n == a->max) { a->lost++; return; }
+        a->lo[a->n] = vlo; a->hi[a->n] = vlo + n; a->bda[a->n] = g_sg[i].bda + (ph - g_sg[i].lo); a->n++;
+        vlo += n; ph += n;
+    }
+}
+void mtl_pool_need(const void *addr, uint64_t len, const char *why);
 int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max) {
     pthread_rwlock_rdlock(&g_rw);
     int n = 0; for (int i = 0; i < g_nsg && n < max; i++) if (g_sg[i].bda) { lo[n] = g_sg[i].lo; hi[n] = g_sg[i].hi; bda[n] = g_sg[i].bda; n++; }
     if (n == max && n < g_nsg) VRED_ONCE("more than %d placed segments: raw global memory sees the first %d", max, max);
+    vrun_acc va = {lo, hi, bda, n, max, 0, {0}, {0}, 0};
+    nvn_sparse_runs(vrun_add, &va);
     pthread_rwlock_unlock(&g_rw);
-    return n;
+    // (Pocket Dock) the physical pages behind a sparse virtual pool's run that only raw global memory reads were never placed (nothing else names them): Cyberpunk 2077's
+    // material layer parameters, read through pointers into virtual pools, all came from the sink (roughness 0: the ground a mirror, the frame burnt white). Placed now;
+    // the table is made again on the next generation (DM_VK_GMEM_PLACE=0: as before)
+    if (va.nneed && VKA_ENV("DM_VK_GMEM_PLACE", 1)) {
+        static _Atomic int nl;
+        for (int k = 0; k < va.nneed; k++) { mtl_pool_need((const void *)(uintptr_t)va.need_ph[k], va.need_n[k], "raw global memory: a sparse virtual pool's physical pages");
+            if (atomic_fetch_add(&nl, 1) < 8) VLOG("raw global memory: physical pages %#llx+%#llx behind a sparse virtual pool placed for the table", (unsigned long long)va.need_ph[k], (unsigned long long)va.need_n[k]); }
+    }
+    { static _Atomic int nl2; static int last_n = -1;   // (Pocket Dock diagnostic) how the table grows: runs, lost runs
+      if ((va.n - n) / 64 != last_n / 64 || va.lost) { if (atomic_fetch_add(&nl2, 1) < 40) VLOG("raw global memory table: %d placed segments + %d sparse runs, %d runs lost (not placed or past %d entries)", n, va.n - n, va.lost, max); last_n = va.n - n; } }
+    if (va.n > n) {   // sorted by start, as the table's search needs (the virtual ranges are disjoint from the placed segments)
+        for (int i = 1; i < va.n; i++) for (int j = i; j > 0 && lo[j] < lo[j - 1]; j--) {
+            uint64_t t; t = lo[j]; lo[j] = lo[j - 1]; lo[j - 1] = t; t = hi[j]; hi[j] = hi[j - 1]; hi[j - 1] = t; t = bda[j]; bda[j] = bda[j - 1]; bda[j - 1] = t;
+        }
+        static _Atomic int logged; if (!atomic_exchange(&logged, 1)) VLOG("raw global memory: %d runs of sparse virtual pools join the table (%d placed segments)%s", va.n - n, n, va.lost ? ", some not placed yet or past its size" : "");
+    }
+    return va.n;
 }
 
 // ---------- Pools ----------

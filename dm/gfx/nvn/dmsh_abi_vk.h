@@ -56,6 +56,10 @@
 #define DMSH_VK_POOL_TEX_COUNT 0x100000
 #define DMSH_VK_POOL_SAMP_BINDING 1
 #define DMSH_VK_POOL_SAMP_COUNT 0x1000
+// Pocket Dock (Cyberpunk 2077): an image handle traced to no slot indexes the storage-image table by its image ID (vka_tex.c bindless_init binding 2, written from RegisterImage)
+#define DMSH_VK_POOL_IMG_BINDING 2
+#define DMSH_VK_POOL_IMG_COUNT 0x10000
+#define DMSH_VK_POOL_IMGBUF_BINDING 3   // Pocket Dock: image buffers (STORAGE_TEXEL_BUFFER) by image ID, the same way
 
 // Binding kinds as numbers: the same kinds as dmsh_abi.h's DMSH_KIND_* strings (the comment names each); what fills them is the same as on Metal
 #define DMSH_VK_KIND_CBUF 1              // cbuf: uniform slot reg (c[3 + reg]), UNIFORM_BUFFER at the bound address and size
@@ -81,6 +85,8 @@
 #define DMSH_VK_KIND_GMEM_LOG 21         // gmem_log: the write log of those stores, STORAGE_BUFFER, cleared per draw or dispatch
 #define DMSH_VK_KIND_SHARED_SPILL 22     // shared_spill: a compute program's shared memory past DMSH_VK_SHARED_MAX, STORAGE_BUFFER, the record's bytes per workgroup slice. Workgroup w
                                          // (linear index (z * groups y + y) * groups x + x) uses slice w mod (the bound range / bytes); slices not cleared (shared memory starts undefined)
+#define DMSH_VK_KIND_IMGBUF_POOL 25      // imgbuf_pool: set 1 binding DMSH_VK_POOL_IMGBUF_BINDING, image buffers by image ID (Android only)
+#define DMSH_VK_KIND_IMG_POOL 24         // img_pool: set 1 binding DMSH_VK_POOL_IMG_BINDING, the storage images by image ID (Android only)
 #define DMSH_VK_KIND_IMG_UBO 23          // img_ubo: image handle in uniform slot reg at byte off (low 20 bits the texture ID, as tex_ubo's), STORAGE_IMAGE or STORAGE_TEXEL_BUFFER; flag ATOMIC
 #define DMSH_VK_KIND_UNKNOWN 255         // ?: not placed; the replay refuses the shader
 
@@ -89,6 +95,7 @@
 #define DMSH_VK_BF_ATOMIC 2              // image atomics on it (R32Uint / R32Sint only)
 #define DMSH_VK_BF_FETCH1D 4             // a 1D integer fetch read as 2D rows of 16384 texels (dmsh_build.py fetch1d): bind a buffer texture there as such rows
 #define DMSH_VK_BF_NOSLOT 8              // a slot kind whose slot was not decoded (reg -1)
+#define DMSH_VK_BF_BACK256 16            // Pocket Dock: a storage buffer whose address is a pushed word (sbuf_ubo, reg 21..28): the shader takes its base 256 bytes before the address (GlobalToStorage.cs PushBackMargin), the host binds it from there
 
 // Image shape of a binding (dim): SPIR-V Dim in the low 3 bits, then these
 #define DMSH_VK_DIM_MASK 7               // 0 1D, 1 2D, 2 3D, 3 cube, 5 buffer (SPIR-V Dim values)

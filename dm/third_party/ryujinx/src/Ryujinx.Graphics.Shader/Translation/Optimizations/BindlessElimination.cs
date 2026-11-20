@@ -51,7 +51,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 }
 
                 bool converted = table == TableHandle.Set && TryConvertBindless(block, resourceManager, gpuAccessor, texOp);
-                if (!converted && texOp.Inst == Instruction.ImageAtomic && texOp.Flags.HasFlag(TextureFlags.AtomicMetal))
+                if (!converted && texOp.Inst == Instruction.ImageAtomic && texOp.Flags.HasFlag(TextureFlags.AtomicMetal) && !gpuAccessor.QueryBindlessImageAtomics())
                 {
                     throw new NotSupportedException("Metal image atomics require a statically resolved image handle.");
                 }
@@ -380,11 +380,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             // nxnative: a sampled texture other than a buffer texture is indexed in the game's whole texture and sampler pools (the replay binds them by ID: dmsh_build.py pool_arrays,
             // nvn_mtl.m pool_gpu), so its arrays take the pool lengths. Buffer textures and images keep arrays of NvnSlotArrayLength, which the replay binds slot by slot (tex_dyn_slots)
             bool pooled = !texOp.Inst.IsImage() && (texOp.Type & SamplerType.Mask) != SamplerType.TextureBuffer;
+            // Pocket Dock: an image (not a buffer image) is indexed in the host's storage-image table when it has one (Android)
+            int imagePoolLength = gpuAccessor.QueryImageArrayLengthFromPool();
+            // (and an image buffer too: Cyberpunk 2077 counts the work of its last pass with atomics on R32UI image buffers by handle, which feed indirect dispatches)
+            bool pooledImage = texOp.Inst.IsImage() && imagePoolLength > 0;
 
             // nxnative: a pooled read takes its handle from any source. Its texture ID indexes the pool as the GPU's does, so where the handle comes from does not matter; a handle the
             // shader computes (RE Engine: a heap index from game memory or a uniform buffer, clamped to its range and ORed with a sampler ID) was deleted and read 0 before.
             // The slot arrays of images and buffer textures keep Ryujinx's limit: the replay binds them only for handles from c2's tables
-            if (!pooled && !IsBindlessHandleAllowed(bindlessHandle))
+            if (!pooled && !pooledImage && !IsBindlessHandleAllowed(bindlessHandle))
             {
                 return false;
             }
@@ -396,7 +400,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             block.Operations.AddBefore(node, new Operation(Instruction.BitwiseAnd, textureHandle, bindlessHandle, OperandHelper.Const(0xfffff)));
             block.Operations.AddBefore(node, new Operation(Instruction.ShiftRightU32, samplerHandle, bindlessHandle, OperandHelper.Const(20)));
 
-            int texturePoolLength = pooled ? Math.Max(BindlessToArray.MinimumArrayLength, gpuAccessor.QueryTextureArrayLengthFromPool()) : NvnSlotArrayLength;
+            int texturePoolLength = pooled ? Math.Max(BindlessToArray.MinimumArrayLength, gpuAccessor.QueryTextureArrayLengthFromPool()) : pooledImage ? Math.Max(BindlessToArray.MinimumArrayLength, imagePoolLength) : NvnSlotArrayLength;
 
             block.Operations.AddBefore(node, new Operation(Instruction.MinimumU32, textureIndex, textureHandle, OperandHelper.Const(texturePoolLength - 1)));
 

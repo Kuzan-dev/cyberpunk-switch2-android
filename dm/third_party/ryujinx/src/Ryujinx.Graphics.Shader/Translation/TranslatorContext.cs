@@ -435,7 +435,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                 GpuAccessor.QueryHostSupportsShaderNonUniformIndexing(),
                 GpuAccessor.QueryHostSupportsTextureShadowLod(),
                 GpuAccessor.QueryHostSupportsViewportMask(),
-                Options.Flags.HasFlag(TranslationFlags.MetalImageAtomics));
+                Options.Flags.HasFlag(TranslationFlags.MetalImageAtomics),
+                GpuAccessor.QueryBindlessImageAtomics());
 
             CodeGenParameters parameters = new CodeGenParameters(attributeUsage, definitions, resourceManager.Properties, hostCapabilities, GpuAccessor, Options.TargetApi);
 

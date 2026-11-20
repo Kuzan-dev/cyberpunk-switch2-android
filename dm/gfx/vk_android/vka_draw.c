@@ -132,7 +132,7 @@ int vka_state_op(vka_dstate *d, uint32_t op, const void *a) {
     case OP_VP_SWIZZLE: { const p_vp_swizzle *b = a; if (b->first >= 0 && b->first + b->n <= 16) memcpy(d->vp_sw[b->first], b->sw, 4 * (size_t)b->n); break; }
     case OP_BLEND_COLOR: memcpy(d->blend_color, ((const p_blend_color *)a)->rgba, 16); break;
     case OP_ALPHA_REF: d->alpha_ref = ((const p_alpha_ref *)a)->ref; break;
-    case OP_PUSH_CONST: { const p_push_const *b = a; if ((uint32_t)b->offset + b->size <= DMSH_PUSH_SIZE) { memcpy(d->b.push[b->compute ? 1 : 0] + b->offset, b->data, b->size); d->s_push = vka_stamp(); } break; }
+    case OP_PUSH_CONST: { const p_push_const *b = a; if ((uint32_t)b->offset + b->size <= DMSH_PUSH_BANK_SIZE) { memcpy(d->b.push[b->compute ? 1 : 0] + b->offset, b->data, b->size); d->s_push = vka_stamp(); } break; }
     case OP_TF_BIND: break;
     case OP_TF_STATE: { const p_tf_state *b = a; d->tf_on = b->what == 0 || b->what == 3; break; }
     case OP_PRIM_RESTART: d->restart = *(const p_prim_restart *)a; break;
@@ -413,8 +413,8 @@ static int g_zdir, g_zlog_pass; static uint32_t g_zlog_n, g_zpart_d;
 static uint32_t g_rtl_gen = UINT32_MAX, g_rtl_w, g_rtl_h, g_rtl_d; static int g_rtl_pass; static _Atomic int g_rtl_lines;
 static int rtl_size(uint32_t w, uint32_t h) {
     uint32_t g = atomic_load_explicit(&vka_env_gen, memory_order_relaxed);
-    if (g != g_rtl_gen) { g_rtl_gen = g; g_rtl_w = g_rtl_h = 0; char b[64]; unsigned a, c; if (vka_env_str("DM_VK_RT_LOG", b, sizeof b) && sscanf(b, "%ux%u", &a, &c) == 2) { g_rtl_w = a; g_rtl_h = c; } }
-    return g_rtl_w && w == g_rtl_w && h == g_rtl_h;
+    if (g != g_rtl_gen) { g_rtl_gen = g; g_rtl_w = g_rtl_h = 0; char b[64]; unsigned a, c; if (vka_env_str("DM_VK_RT_LOG", b, sizeof b) && sscanf(b, "%ux%u", &a, &c) == 2) { g_rtl_w = a; g_rtl_h = c; } else if (vka_env_str("DM_VK_RT_LOG", b, sizeof b) && b[0] == '*') g_rtl_w = g_rtl_h = UINT32_MAX; }
+    return g_rtl_w && ((w == g_rtl_w && h == g_rtl_h) || g_rtl_w == UINT32_MAX);   // (Pocket Dock: `*` = every pass)
 }
 static int rtl_room(void) { int lim = VKA_ENV("DM_VK_RT_LOG_LINES", 400), n = atomic_load(&g_rtl_lines); while (n < lim) if (atomic_compare_exchange_weak(&g_rtl_lines, &n, n + 1)) return 1; return 0; }
 static uint64_t key_of(const prog_t *p, int st) { vka_progsh ps; return p && vka_prog_shaders(p, &ps) && ps.sh[st] ? ps.sh[st]->key : 0; }   // DM_VK_RT_LOG
@@ -869,8 +869,13 @@ static VkPrimitiveTopology topo_class(VkPrimitiveTopology t) {   // the pipeline
 }
 
 // ---------- Guest memory as descriptors ----------
+int nvn_sparse_resolve(uint64_t a, uint64_t n, uint64_t *phys);   // hle_nvn.c
+int nvn_sparse_gather(uint64_t a, void *dst, uint64_t n);   // hle_nvn.c
 static int cpu_read(uint64_t addr, void *out, size_t n) {   // guest bytes as the CPU sees them now, overlaid with any inline updates deferred in the open pass
-    int ok = vka_addr(addr, n, NULL, NULL, NULL) ? (memcpy(out, (const void *)(uintptr_t)addr, n), 1) : !plat_mem_read(addr, out, n);
+    uint64_t ph; int sp = nvn_sparse_resolve(addr, n ? n : 1, &ph); uint64_t src = sp ? ph : addr;   // (Pocket Dock: a sparse virtual pool's address reads its physical pages; Android does not alias them)
+    int ok = vka_addr(src, n, NULL, NULL, NULL) ? (memcpy(out, (const void *)(uintptr_t)src, n), 1) : 0;
+    if (!ok && !sp && n && nvn_sparse_gather(addr, out, n)) ok = 1;   // pages that are not one physical run: gathered page by page
+    if (!ok) ok = !plat_mem_read(src, out, n);
     if (ok && UB.n) ub_apply(addr, out, n);
     return ok;
 }
@@ -886,7 +891,7 @@ static int res_word(const vka_bstate *s, const vka_res *r, int n, int binding, i
         if (r[i].binding != binding || word < 0) continue;
         if (r[i].what == VKA_R_BUF) return (!r[i].size || (uint64_t)word * 4 + 4 <= r[i].size) && cpu_read(r[i].addr + (uint64_t)word * 4, v, 4);
         if (r[i].what == VKA_R_DRV) {
-            static uint8_t seg[DMSH_DRV_SIZE > DMSH_PUSH_SIZE ? DMSH_DRV_SIZE : DMSH_PUSH_SIZE];
+            static uint8_t seg[DMSH_DRV_SIZE > DMSH_PUSH_BANK_SIZE ? DMSH_DRV_SIZE : DMSH_PUSH_BANK_SIZE];
             size_t sz = vka_drv_size(r[i].bank); if ((size_t)word * 4 + 4 > sz) return 0;
             vka_drv_fill(s, 1, r[i].bank, 0, seg); memcpy(v, seg + (size_t)word * 4, 4); return 1;
         }
@@ -954,6 +959,7 @@ static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
         UB.m_valid = 1; UB.m_seq = UB.seq; UB.m_addr = addr; UB.m_size = sz; UB.m_span = s;
         *bi = (VkDescriptorBufferInfo){s.buf, s.off, sz}; return 1;
     }
+    if (run && run < size && VKA_ENV("DM_VK_SPARSE_GATHER", 1)) { uint64_t ph; if (nvn_sparse_resolve(addr, 1, &ph)) run = 0; }   // (Pocket Dock: sparse pages not one run: the copy below gathers them)
     if (run && !(o % V.ub_align) && !(addr % V.ub_align)) { *bi = (VkDescriptorBufferInfo){b, o, run}; return 1; }
     vka_span s; if (!vka_scratch(size, V.ub_align, &s)) return 0;
     if (!cpu_read(addr, s.ptr, size)) { memset(s.ptr, 0, size); VRED_ONCE("uniform buffer at %#llx is not readable: it reads zeros", (unsigned long long)addr); }
@@ -963,7 +969,7 @@ static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
 }
 // DM_VK_SB_PEEK=<hex key>[,…] (diagnostic): the storage buffers those shaders may write, as the CPU sees them when the draw or dispatch is recorded and again once its
 // submission has completed (vka_draw_peek_commit), to follow sums a shader leaves for the CPU (agl's scene analysis). The first DM_VK_SB_PEEK_LINES (default 200) lines from frame DM_VK_SB_PEEK_FROM (default 0) are logged
-typedef struct sb_peek { struct sb_peek *next; uint64_t key, addr, size, frame, fence; int st, binding, flags, n; uint32_t w[64]; } sb_peek;
+typedef struct sb_peek { struct sb_peek *next; uint64_t key, addr, size, frame, fence; int st, binding, flags, n; uint32_t w[512]; } sb_peek;
 static sb_peek *g_peek;   // this submission's, handed to the completion at its commit
 static _Atomic int g_peek_lines;
 static int peek_room(void) {   // counts a line only while below the limit, so a larger DM_VK_SB_PEEK_LINES set later gives room again
@@ -1007,7 +1013,8 @@ enum { RW_SLOTS = 192, RW_SUBS = 8 };
 typedef struct { vka_span s; uint64_t frame, fence; int n, len, busy; uint8_t rec[64]; struct { uint64_t key, a, b; char kind; } ev[RW_SLOTS]; } rw_sub;
 static rw_sub g_rws[RW_SUBS], *g_rwc; static _Atomic int g_rw_lines;
 static int rw_range(uint64_t *addr, int *len) {
-    static uint64_t a; static int n = -1;
+    static uint64_t a; static int n = -1; static char last[48];   // (Pocket Dock: re-read when the value changes, so `env DM_VK_RANGE_WATCH=` works live)
+    { const char *q = getenv("DM_VK_RANGE_WATCH"); if (!q) q = ""; if (strncmp(q, last, sizeof last - 1)) { snprintf(last, sizeof last, "%s", q); n = -1; } }
     if (n < 0) { const char *q = getenv("DM_VK_RANGE_WATCH"); char *e = NULL; a = q ? strtoull(q, &e, 16) : 0; n = 0;
         if (a) { n = e && *e == '+' ? (int)strtol(e + 1, NULL, 16) : 16; if (n <= 0) n = 16; if (n > 64) n = 64; n = (n + 3) & ~3; } }
     *addr = a; *len = n; return n > 0;
@@ -1122,7 +1129,8 @@ static void gmem_reach(uint64_t key, const sb_peek *p) {
     #undef SEG
 }
 static void sb_peek_note(uint64_t key, int st, const vka_res *r) {
-    static uint64_t keys[64]; static int nk = -1;
+    static uint64_t keys[64]; static int nk = -1; static uint32_t kgen = ~0u;
+    { uint32_t g = atomic_load_explicit(&vka_env_gen, memory_order_relaxed); if (g != kgen) { kgen = g; nk = -1; } }   // (Pocket Dock: live, re-read when env changes)
     if (nk < 0) { nk = 0; for (const char *q = getenv("DM_VK_SB_PEEK"); q && *q && nk < 64;) { char *e; unsigned long long k = strtoull(q, &e, 16); if (e == q) break; keys[nk++] = k; q = *e == ',' ? e + 1 : e; } }
     int hit = 0; for (int i = 0; i < nk && !hit; i++) hit = keys[i] == key;
     if (hit) sb_watch_add(key, r);
@@ -1130,8 +1138,8 @@ static void sb_peek_note(uint64_t key, int st, const vka_res *r) {
     uint64_t vka_frame(void);
     if (vka_frame() < (uint64_t)VKA_ENV("DM_VK_SB_PEEK_FROM", 0)) return;   // not yet: the lines are kept for the frames asked for
     sb_peek *p = calloc(1, sizeof *p); if (!p) return;
-    p->key = key; p->addr = r->addr; p->size = r->size; p->frame = vka_frame(); p->st = st; p->binding = (int)r->binding; p->flags = (int)r->flags;
-    p->n = r->size && r->size < 256 ? (int)(r->size / 4) : 64;
+    p->key = key; p->addr = r->addr + (uint64_t)VKA_ENV("DM_VK_SB_PEEK_OFF", 0); p->size = r->size;   // (Pocket Dock: DM_VK_SB_PEEK_OFF=<bytes>, live: read from that far in, e.g. 256 past a BACK256 binding's base) p->frame = vka_frame(); p->st = st; p->binding = (int)r->binding; p->flags = (int)r->flags;
+    p->n = r->size && r->size < 2048 ? (int)(r->size / 4) : 512;   // (Pocket Dock: 512 words, was 64)
     if (!cpu_read(p->addr, p->w, (size_t)p->n * 4)) { free(p); return; }
     if (peek_room()) { peek_line(p, "recorded", 0); gmem_reach(key, p); }
     p->next = g_peek; g_peek = p;
@@ -1139,7 +1147,8 @@ static void sb_peek_note(uint64_t key, int st, const vka_res *r) {
 // DM_VK_UB_PEEK=<hex key>[,…] (diagnostic): the uniform buffers (constant buffers) those shaders' draws and dispatches bind from guest memory, as the CPU sees them when
 // recorded: 16 words from word DM_VK_UB_PEEK_AT (default 0) as hex and float, to check a pass's parameters (a tone map's curve, a colour matrix). Shares DM_VK_SB_PEEK_FROM / _LINES
 static void ub_peek_note(uint64_t key, int st, const vka_res *r) {
-    static uint64_t keys[64]; static int nk = -1;
+    static uint64_t keys[64]; static int nk = -1; static uint32_t kgen = ~0u;
+    { uint32_t g = atomic_load_explicit(&vka_env_gen, memory_order_relaxed); if (g != kgen) { kgen = g; nk = -1; } }   // (Pocket Dock: live)
     if (nk < 0) { nk = 0; for (const char *q = getenv("DM_VK_UB_PEEK"); q && *q && nk < 64;) { char *e; unsigned long long k = strtoull(q, &e, 16); if (e == q) break; keys[nk++] = k; q = *e == ',' ? e + 1 : e; } }
     int hit = 0; for (int i = 0; i < nk && !hit; i++) hit = keys[i] == key;
     uint64_t vka_frame(void);
@@ -1195,11 +1204,40 @@ static void rt_peek(const char *what, int i, const tex_t *t, const vka_img *im, 
          (unsigned long long)t->serial, t->d.target, t->d.format, t->d.width, t->d.height, t->d.depth, t->d.levels, (void *)t->mem, lv, l0, nl,
          im ? (unsigned long long)im->serial : 0ULL, im ? (const void *)im->mem : NULL, im ? im->w : 0, im ? im->h : 0, im ? im->layers : 0, im ? im->levels : 0);
 }
+// (Pocket Dock) a read-only storage buffer bound DMSH_VK_BF_BACK256 (the translator's base 256 bytes before a pushed address, vka_bind.c) whose 256 bytes before lie outside
+// placed guest RAM: the pushed address starts its pool (Cyberpunk 2077's texture handle table, pushed in block 7 at a pool's first byte), so the binding failed and every material
+// shader read handle 0: a G-buffer with no albedo. Bound instead from a copy (scratch: the guest bytes at the address, after 256 zero bytes and the alignment), made once per
+// submission and address (DM_VK_BACK256_COPY_KB, 1024: how much is copied). DM_VK_BACK256_COPY=0: unbound, as before
+static int back256_copy(uint64_t addr, VkDescriptorBufferInfo *bi) {
+    if (!VKA_ENV("DM_VK_BACK256_COPY", 1)) return 0;
+    uint64_t vka_fence_last(void); uint64_t fence = vka_fence_last();
+    static struct { uint64_t addr, fence; VkDescriptorBufferInfo bi; } c[8]; static int nx;
+    for (int k = 0; k < 8; k++) if (c[k].addr == addr && c[k].fence == fence && c[k].bi.buffer) { *bi = c[k].bi; return 1; }
+    uint64_t lead = 0; VkBuffer b; VkDeviceSize o; uint64_t want = (uint64_t)VKA_ENV("DM_VK_BACK256_COPY_KB", 1024) * 1024;
+    for (lead = 0; lead <= 256 + 64; lead += 64) if (vka_addr_run(addr + lead, 64, &b, &o)) break;   // the first placed byte past the address
+    if (lead > 256 + 64) return 0;
+    uint64_t run = vka_addr_run(addr + lead, want, &b, &o); if (!run) return 0;
+    vka_span sp; if (!vka_scratch(lead + run, V.sb_align ? V.sb_align : 64, &sp)) return 0;
+    memset(sp.ptr, 0, (size_t)lead);
+    if (!cpu_read(addr + lead, (uint8_t *)sp.ptr + lead, (size_t)run)) return 0;
+    *bi = (VkDescriptorBufferInfo){sp.buf, sp.off, lead + run};
+    int k = nx++ & 7; c[k].addr = addr; c[k].fence = fence; c[k].bi = *bi;
+    static _Atomic int nl; if (atomic_fetch_add(&nl, 1) < 8) VLOG("storage buffer at %#llx: its first %llu bytes are outside placed guest RAM (a pushed address that starts its pool): bound from a copy of %llu bytes", (unsigned long long)addr, (unsigned long long)lead, (unsigned long long)run);
+    return 1;
+}
 static int ssbo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
     VkBuffer b; VkDeviceSize o;
     uint64_t run = vka_addr_run(addr, size ? size : V.sb_range, &b, &o);
-    if (!run) { VRED_ONCE("storage buffer at %#llx is not in placed guest RAM: it is not bound", (unsigned long long)addr); return 0; }
+    if (!run && VKA_ENV("DM_VK_SSBO_PLACE", 1)) {   // (Pocket Dock) an address no NVN call handed over (a game pushes it: Cyberpunk 2077's texture handle table in push block 7)
+        // lies in a pool placed lazily that nothing asked for yet: placed now, as for a buffer address the game took (vka_mem.c mtl_pool_need), and looked up again
+        void mtl_pool_need(const void *addr, uint64_t len, const char *why);
+        mtl_pool_need((const void *)(uintptr_t)addr, size ? size : (uint64_t)VKA_ENV("DM_VK_SSBO_PLACE_KB", 8192) * 1024, "a storage buffer address a shader reads from a push bank or table");
+        run = vka_addr_run(addr, size ? size : V.sb_range, &b, &o);
+        static _Atomic int nl; if (run && atomic_fetch_add(&nl, 1) < 8) VLOG("storage buffer at %#llx: its pool placed when a shader bound it (an address no NVN call handed over)", (unsigned long long)addr);
+    }
+    if (!run) { static _Atomic int nr; if (atomic_fetch_add(&nr, 1) < 16) VRED("storage buffer at %#llx is not in placed guest RAM: it is not bound", (unsigned long long)addr); return 0; }
     if (run > V.sb_range) run = V.sb_range;
+    if (size && run < size && run < V.sb_range) { uint64_t ph; if (nvn_sparse_resolve(addr, 1, &ph)) VRED_ONCE("storage buffer at %#llx+%#llx: its sparse virtual pages are not one physical run: bound as far as the run goes (%#llx)", (unsigned long long)addr, (unsigned long long)size, (unsigned long long)run); }
     *bi = (VkDescriptorBufferInfo){b, o, run}; return 1;
 }
 // Driver segments (c0, c2, the push bank) and raw global memory's table, kept from the last draw of this submission that filled them: a draw whose segment holds the same
@@ -1296,6 +1334,19 @@ static void spill_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t ns) {
     #undef PART
     #undef MIN
 }
+// (Pocket Dock) NVN2's texture handle table for a pushed address 0 (vka_bind.c VKA_R_TEXID_TABLE): the shader reads word ((0 + 0x700-word's ID * 8) − ((0 − 256) & −64)) / 4
+// = 2 × ID + 64, so word 64 + 2 × ID holds ID (the replay's handle is the texture ID itself; the shader ORs the sampler bits in). 2^20 IDs, made once
+static int texid_table(VkDescriptorBufferInfo *bi) {
+    static vka_span t; static int made, failed;
+    const uint64_t n = 1u << 20, bytes = (64 + 2 * n) * 4;
+    if (!made && !failed) {
+        if (!vka_static(bytes, 256, &t)) { failed = 1; VRED("texture handle table (%llu bytes): no static memory", (unsigned long long)bytes); }
+        else { uint32_t *w = (uint32_t *)t.ptr; memset(w, 0, (size_t)bytes); for (uint64_t i = 0; i < n; i++) w[64 + 2 * i] = (uint32_t)i; made = 1;
+               VLOG("texture handle table: NVN2's driver table at c[24] + 0x700 stood in by an identity table of %llu IDs (DM_VK_TEXID_TABLE=0: none)", (unsigned long long)n); }
+    }
+    if (!made) return 0;
+    *bi = (VkDescriptorBufferInfo){t.buf, t.off, bytes}; return 1;
+}
 static int gmem_log(VkDescriptorBufferInfo *bi) {
     if (vka_tex_gml_take(bi)) return 1;   // read when the submission is done: the textures over the pages its stores wrote are uploaded again
     size_t n = vka_gml_bytes(vka_shader_lib_differs());   // (none free: a cleared one nobody reads, of the playing library's format, vka_gml.h)
@@ -1329,6 +1380,14 @@ VkImageView placeholder(uint8_t dim, int storage) {
 // else one in DM_VK_PACE_PROF for the pace line). Cumulative; each reader keeps its own last reading. g_pt_n: draws timed, g_pt_tot: their whole time
 static uint64_t g_pt_last, g_pt[9], g_ps[6], g_pt_n, g_pt_tot; static int g_pt_ph;
 static inline uint64_t cntvct(void) { uint64_t v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v; }
+uint64_t vka_frame(void);
+// DM_VK_ADDR_FIND=<hex guest address> (live): logs the draws and dispatches whose uniform or storage buffer binding covers it (the first 200)
+static uint64_t addr_find(void) {
+    static uint32_t gen = ~0u; static uint64_t a;
+    uint32_t g = atomic_load_explicit(&vka_env_gen, memory_order_relaxed);
+    if (g != gen) { gen = g; const char *e = getenv("DM_VK_ADDR_FIND"); a = e ? strtoull(e, NULL, 16) : 0; }
+    return a;
+}
 // ---------- Set 0 from the walk ----------
 typedef struct { VkWriteDescriptorSet w[512]; VkDescriptorBufferInfo bi[512]; VkDescriptorImageInfo ii[512]; VkBufferView bv[512]; uint64_t ad[512]; uint8_t dim[512]; uint32_t n; } writes_t;   // ad: a guest buffer's address (0 = other); dim: the shape the shader declares (set_no_nulls)
 static writes_t g_w;
@@ -1363,10 +1422,35 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
             int storage = r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             switch (r[i].what) {
             case VKA_R_BUF: ok = storage ? ssbo_desc(r[i].addr, r[i].size, bi) : ubo_desc(r[i].addr, r[i].size, bi);
+                if (!ok && storage && (r[i].flags & DMSH_VK_BF_BACK256) && !(r[i].flags & DMSH_VK_BF_RW)) ok = back256_copy(r[i].addr, bi);
                 if (ok && storage && (r[i].flags & DMSH_VK_BF_RW)) vka_tex_gw_opaque(r[i].addr, bi->range);   // the shader may store into it
                 if (ok && storage) sb_peek_note(sh->key, st, &r[i]);
                 if (ok && !storage) ub_peek_note(sh->key, st, &r[i]);
                 if (ok) sb_watch_use(sh->key, st, &r[i], storage, bi);
+                {   // (Pocket Dock diagnostic DM_VK_PEEK_FIND=<texture ID>, live: which shader's uniform / storage buffer holds that ID as a handle's low 20 bits, at which offset)
+                    int fid = VKA_ENV("DM_VK_PEEK_FIND", 0); static _Atomic int nfl;
+                    {   // (Pocket Dock diagnostic DM_VK_PEEK_WORD=<hex word>, live: the same search for a whole 32-bit word, e.g. a pointer's low half)
+                        char pw[24]; static _Atomic int nwl;
+                        if (ok && VKA_ENV("DM_VK_PEEK_WORD_ON", 0) && vka_env_str("DM_VK_PEEK_WORD", pw, sizeof pw) && pw[0] && atomic_load(&nwl) < VKA_ENV("DM_VK_PEEK_FIND_LINES", 300)) {
+                            uint32_t want = (uint32_t)strtoul(pw, NULL, 16), wb[1024]; uint64_t n = bi->range && bi->range < sizeof wb ? bi->range : sizeof wb;
+                            if (want && cpu_read(r[i].addr, wb, (size_t)(n & ~3ull))) for (uint64_t q = 0; q < n / 4; q++) if (wb[q] == want) {
+                                if (atomic_fetch_add(&nwl, 1) < VKA_ENV("DM_VK_PEEK_FIND_LINES", 300))
+                                    VLOG("peek word %08x: frame %llu shader %016llx stage %d binding %u %s flags %#x addr %#llx byte %llu (next word %08x)", want, (unsigned long long)vka_frame(), (unsigned long long)sh->key, st,
+                                         r[i].binding, storage ? "storage" : "uniform", r[i].flags, (unsigned long long)r[i].addr, (unsigned long long)(q * 4), q + 1 < n / 4 ? wb[q + 1] : 0);
+                                break; } }
+                    }
+                    if (ok && fid > 0 && atomic_load(&nfl) < VKA_ENV("DM_VK_PEEK_FIND_LINES", 300)) {
+                        uint32_t wb[1024]; uint64_t n = bi->range && bi->range < sizeof wb ? bi->range : sizeof wb;
+                        if (cpu_read(r[i].addr, wb, (size_t)(n & ~3ull))) for (uint64_t q = 0; q < n / 4; q++) if ((wb[q] & 0xfffff) == (uint32_t)fid && (wb[q] >> 20) < 4096) {
+                            if (atomic_fetch_add(&nfl, 1) < VKA_ENV("DM_VK_PEEK_FIND_LINES", 300))
+                                VLOG("peek find %d: frame %llu shader %016llx stage %d binding %u %s flags %#x addr %#llx byte %llu (word %08x)", fid, (unsigned long long)vka_frame(), (unsigned long long)sh->key, st,
+                                     r[i].binding, storage ? "storage" : "uniform", r[i].flags, (unsigned long long)r[i].addr, (unsigned long long)(q * 4), wb[q]);
+                            break; } }
+                }
+                { uint64_t fa = addr_find(); static _Atomic int nf; if (fa) {   // (Pocket Dock diagnostic, live: who binds this guest address)
+                    if (fa && fa >= r[i].addr && fa < r[i].addr + (bi->range ? bi->range : 1) && atomic_fetch_add(&nf, 1) < 200)
+                        VLOG("addr find: frame %llu shader %016llx stage %d binding %u %s%s addr %#llx+%#llx", (unsigned long long)vka_frame(), (unsigned long long)sh->key, st, r[i].binding,
+                             storage ? "storage" : "uniform", (r[i].flags & DMSH_VK_BF_RW) ? " rw" : "", (unsigned long long)r[i].addr, (unsigned long long)bi->range); } }
                 break;
             case VKA_R_C1: if (sh->c1_len) *bi = (VkDescriptorBufferInfo){sh->c1.buf, sh->c1.off, (sh->c1_len + 15) & ~(VkDeviceSize)15}; else ok = 0; break;
             case VKA_R_SUPPORT:
@@ -1384,6 +1468,7 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
                 if (g_prof) g_ps[3] += cntvct() - td_;
                 break; }
             case VKA_R_GMEM_MAP: ok = gmem_map(bi); break;
+            case VKA_R_TEXID_TABLE: ok = texid_table(bi); break;
             case VKA_R_GMEM_LOG: ok = gmem_log(bi); break;
             case VKA_R_SHARED_SPILL: ok = st == 5 && g_spill_range && g_spill.buf; if (ok) *bi = (VkDescriptorBufferInfo){g_spill.buf, g_spill.off, g_spill_range}; break;
             default: ok = 0; break;
@@ -1435,6 +1520,32 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
     }
     return 1;
 }
+// DM_VK_SBUF_NULL=<NVN stage mask, hex> (diagnostic, live): storage buffers whose address the shader reads from a push bank (KIND_SBUF_UBO, reg 21..28) are bound to
+// nothing, as before they got a slot (GlobalToStorage.cs: c[24..31] + a c1 offset), in the stages of the mask and, with DM_VK_SBUF_NULL_KEYS=<file of hex keys>, only
+// for the shaders listed (to find one whose newly bound buffer hangs the GPU)
+static uint64_t *g_snk; static int g_nsnk;
+static int sbuf_null_on(int st, uint64_t key) {
+    static uint32_t gen = ~0u; static unsigned mask;
+    uint32_t g = atomic_load_explicit(&vka_env_gen, memory_order_relaxed);
+    if (g != gen) { gen = g; const char *e = getenv("DM_VK_SBUF_NULL"); mask = e ? (unsigned)strtoul(e, NULL, 16) : 1u << 5;
+        free(g_snk); g_snk = NULL; g_nsnk = 0; const char *f = getenv("DM_VK_SBUF_NULL_KEYS"); FILE *fp = f && *f ? fopen(f, "r") : NULL;
+        // (no default since 2026-11-19: Cyberpunk 2077's light tile list writer 54965357141e7f1d used to be nulled here; its hang was the gather bias in the sampler index
+        // (TexturePass.cs) and the float load of its counter through an R32_UINT view (vka_tbuf.c float_twin))
+        if (!e && !(f && *f)) mask = 0;
+        if (fp) { char ln[64]; int cap = 0; while (fgets(ln, sizeof ln, fp)) { uint64_t k = strtoull(ln, NULL, 16); if (!k) continue;
+                      if (g_nsnk == cap) { cap = cap ? cap * 2 : 256; g_snk = realloc(g_snk, (size_t)cap * 8); } g_snk[g_nsnk++] = k; } fclose(fp);
+                  VLOG("sbuf null: %d keys from %s, stage mask %#x", g_nsnk, f, mask); } }
+    if (!(mask >> st & 1)) return 0;
+    if (!g_snk) return 1;
+    for (int i = 0; i < g_nsnk; i++) if (g_snk[i] == key) return 1;
+    return 0;
+}
+static void sbuf_null(const vka_shader *s, vka_res *r, int n) {
+    for (int i = 0; i < n; i++) {
+        if (r[i].what != VKA_R_BUF || r[i].desc != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) continue;
+        for (unsigned j = 0; j < s->e->bind_count; j++) if (s->b[j].binding == r[i].binding && s->b[j].kind == DMSH_VK_KIND_SBUF_UBO && s->b[j].reg >= DMSH_PUSH_BANK - 3) { r[i].what = VKA_R_NULL; break; }
+    }
+}
 // Each stage's bindings, walked once a draw or dispatch (walk_all): the images first used are made from them (make_images), then set 0 is written from them (bind_sets)
 static struct { int n[VKA_NSTAGE], pool[VKA_NSTAGE]; char why[VKA_NSTAGE][200]; vka_res r[VKA_NSTAGE][512]; } g_wk;
 static void walk_all(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE]) {
@@ -1443,6 +1554,7 @@ static void walk_all(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE]) {
     for (int st = 0; st < VKA_NSTAGE; st++) {
         vka_shader *s = sh[st]; g_wk.n[st] = 0; g_wk.pool[st] = 0; if (!s) continue;
         g_wk.n[st] = vka_walk(&d->b, st, s->e, s->b, s->lib->h->ssbo_align, V.sb_align, rd_cb, NULL, g_wk.r[st], 512, &g_wk.pool[st], g_wk.why[st], sizeof g_wk.why[st]);
+        if (g_wk.n[st] > 0 && sbuf_null_on(st, s->key)) sbuf_null(s, g_wk.r[st], g_wk.n[st]);
     }
     if (g_prof) g_ps[0] += cntvct() - t0_;
 }
@@ -1565,8 +1677,8 @@ static int sets_push(const vka_layout *lay, VkPipelineBindPoint bp, int any_pool
     if (g_prof) g_ps[2] += cntvct() - t2_;
     if (any_pool) vka_tex_pfb_draw();   // (its pool reads are reported: this submission copies the bitmap out, vka_tex.c "Texture pool reads")
     if (any_pool) {   // set 1 the pool, and in the same call set 2 the pool reads' bitmap when they are reported (vka_tex.c "Texture pool reads")
-        VkDescriptorSet ps[2] = {vka_bindless_set(), vka_pfb_set()};
-        if (ps[0]) vk.vkCmdBindDescriptorSets(g_cb, bp, lay->layout, 1, ps[1] ? 2 : 1, ps, 0, NULL); else VRED_ONCE("a shader reads the texture pool and there is no pool set");
+        VkDescriptorSet ps[4] = {vka_bindless_set(), vka_pfb_set(), vka_img_set(), vka_ibuf_set()};   // (sets 3 and 4: the storage-image and image-buffer tables' own, Pocket Dock)
+        if (ps[0]) vk.vkCmdBindDescriptorSets(g_cb, bp, lay->layout, 1, !ps[1] ? 1 : !ps[2] ? 2 : ps[3] ? 4 : 3, ps, 0, NULL); else VRED_ONCE("a shader reads the texture pool and there is no pool set");
     }
     return 1;
 }
@@ -1734,6 +1846,18 @@ static void vin_build(const vka_dstate *d, const vka_shader *vs, vka_gkey *k) {
 // The vertex buffers the command buffer holds (slot: buffer, offset, size): a draw binds only the slots that changed, consecutive ones in one call. Vulkan keeps vertex
 // buffer bindings across pipeline binds and passes for the life of the command buffer; forgotten with the dynamic state (vka_dyn_invalidate: a new command buffer or
 // part). Profile p2: vin_bind was 13 % of the replay thread, one vkCmdBindVertexBuffers2 a stream a draw. DM_VK_VB_FILTER=0 (live): every slot every draw
+// Pocket Dock: a buffer of a sparse virtual pool whose pages are not one run of physical pages (vka_addr_run stops at the run's end): a scratch copy of its pages as the CPU
+// sees them now (the GPU's later writes into them are not seen; Cyberpunk's meshes there are streamed in by the CPU). DM_VK_SPARSE_GATHER=0 (live): bound as far as the run goes
+static uint64_t g_sp_gather, g_sp_gather_bytes;
+static int sparse_gathered(uint64_t addr, uint64_t size, VkBuffer *b, VkDeviceSize *o) {
+    if (!VKA_ENV("DM_VK_SPARSE_GATHER", 1)) return 0;
+    vka_span s; uint64_t ph;
+    if (nvn_sparse_resolve(addr, 1, &ph) == 0 || !vka_scratch(size, 16, &s) || !nvn_sparse_gather(addr, s.ptr, size)) return 0;
+    if (!g_sp_gather++) VLOG("sparse buffer at %#llx+%#llx: its virtual pages are not one run of physical pages: drawn from a gathered copy (DM_VK_SPARSE_GATHER)", (unsigned long long)addr, (unsigned long long)size);
+    g_sp_gather_bytes += size;
+    if ((g_sp_gather & (g_sp_gather - 1)) == 0 && g_sp_gather > 1) VLOG("sparse buffers gathered: %llu (%.1f MB)", (unsigned long long)g_sp_gather, g_sp_gather_bytes / 1e6);
+    *b = s.buf; *o = s.off; return 1;
+}
 static struct { int valid, vin_stale; VkBuffer b[33]; VkDeviceSize o[33], sz[33]; uint32_t vnb, vna; VkVertexInputBindingDescription2EXT vb[33]; VkVertexInputAttributeDescription2EXT va[32]; } VB;
 static void vb_set(uint32_t slot, VkBuffer b, VkDeviceSize o, VkDeviceSize sz, uint32_t *n0, uint32_t *nn, VkBuffer *rb, VkDeviceSize *ro, VkDeviceSize *rs) {
     if (slot >= 33) return;
@@ -1757,6 +1881,7 @@ static void vin_bind(const vka_dstate *d) {
         VkBuffer b = g_zero.buf; VkDeviceSize o = g_zero.off, sz = 65536;
         uint64_t addr = d->vbuf[st].address, size = d->vbuf[st].size;
         if (addr) { VkBuffer cb; VkDeviceSize co; uint64_t run = vka_addr_run(addr, size ? size : 1ull << 30, &cb, &co);
+                    if (run && size && run < size && size <= (16u << 20) && sparse_gathered(addr, size, &cb, &co)) run = size;   // (Pocket Dock: sparse pages not one run)
                     if (run) { b = cb; o = co; sz = run; } else VRED_ONCE("vertex stream at %#llx is not in placed guest RAM: it reads zeros", (unsigned long long)addr); }
         vb_set(st, b, o, sz, &n0, &nn, rb, ro, rs);
     }
@@ -2020,6 +2145,14 @@ static int ss_slot(uint64_t vs, uint64_t fs, uint64_t gs) {
     return -1;
 }
 static void ss_tick(void) { if (!g_ss_t0) g_ss_t0 = ss_now(); if (!(++g_ss_tick & 4095) && ss_now() - g_ss_t0 > 2000000000ull) ss_dump(); }
+// DM_VK_SKIP_VS=<vertex key>[,...] (live, up to 64): draws whose vertex shader is one of these are not drawn (Cyberpunk: which vertex shaders draw the "shards")
+static int skip_vs(uint64_t vs) {
+    static uint32_t gen = ~0u; static uint64_t keys[64]; static int nk;
+    uint32_t g = atomic_load_explicit(&vka_env_gen, memory_order_relaxed);
+    if (g != gen) { gen = g; nk = 0; const char *e = getenv("DM_VK_SKIP_VS"); while (e && *e && nk < 64) { char *end; uint64_t k = strtoull(e, &end, 16); if (end == e) break; keys[nk++] = k; e = *end ? end + 1 : end; } }
+    for (int i = 0; i < nk; i++) if (keys[i] == vs) return 1;
+    return 0;
+}
 static int skip_fs(uint64_t fs) {
     static uint32_t gen = ~0u; static uint64_t keys[8]; static int nk;
     uint32_t g = atomic_load_explicit(&vka_env_gen, memory_order_relaxed);
@@ -2350,6 +2483,15 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         if (bad) { g_skipped++; SKIP_COUNT(bad); return; }   // a refused or missing shader (logged when it was made; a missing one is not the device's: vka_skipwarn.h)
         if (!sh[0]) SKIP("draw with no vertex shader bound: skipped");
         if (sh[1] && (sh[1]->e->flags & DMSH_VK_F_MESH_PRIM)) SKIP("pixel shader %016llx reads per-primitive mesh outputs and is drawn with a vertex shader: skipped", (unsigned long long)sh[1]->key);
+        // Pocket Dock: a pixel shader reading locations its vertex shader does not write (no geometry or tessellation between): those inputs made (0, 0, 0, 1)
+        // (vka_shader_io / vka_shader_remap), as Qualcomm's driver refuses such a pipeline (-13). DM_VK_VARY_MATCH=0: as before
+        if (sh[1] && !sh[2] && !sh[3] && !sh[4] && VKA_ENV("DM_VK_VARY_MATCH", 1)) {
+            uint32_t fi, fo, vi, vo; vka_shader_io(sh[1], &fi, &fo); vka_shader_io(sh[0], &vi, &vo);
+            uint32_t miss = fi & ~vo;
+            if (miss && !(miss >> 16)) { uint64_t map = 0; for (int L = 0; L < 16; L++) map |= (uint64_t)((miss >> L & 1) ? 0xf : L) << (4 * L);
+                vka_shader *r = vka_shader_remap(sh[1], map); if (r) sh[1] = r; }
+            else if (miss) VRED_ONCE("pixel shader %016llx reads input locations past 15 its vertex shader %016llx does not write: drawn as it is", (unsigned long long)sh[1]->key, (unsigned long long)sh[0]->key);
+        }
         if (d->rast_discard && d->tf_on) SKIP("transform feedback is not on Vulkan yet (F_TF): the draw is skipped");
         if (d->tf_on) VRED_ONCE("transform feedback is not on Vulkan yet: the draw is drawn without capture");
     }
@@ -2377,6 +2519,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     }
     if (expand && ind) SKIP("an indirect draw of quads or a line loop is not on Vulkan yet: skipped");
     if (!mesh && sh[1] && skip_fs(sh[1]->key)) { g_skipped++; return; }
+    if (!mesh && sh[0] && skip_vs(sh[0]->key)) { g_skipped++; return; }
     if (bisect_drop(sh)) { g_skipped++; return; }
     if (!mesh && VKA_ENV("DM_VK_SHADER_STATS", 0)) {
         int slot = ss_slot(sh[0]->key, sh[1] ? sh[1]->key : 1, sh[2] ? sh[2]->key : 0); g_ss_last = slot;
@@ -2488,7 +2631,11 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
             k.att[i] = (typeof(k.att[i])){1, (uint8_t)bfac(b.src_rgb), (uint8_t)bfac(b.dst_rgb), (uint8_t)bop(b.eq_rgb), (uint8_t)bfac(b.src_a), (uint8_t)bfac(b.dst_a), (uint8_t)bop(b.eq_a), (uint8_t)m};
         }
     }
-    if (src1_used) VRED_ONCE("a SRC1 blend factor with no dual-source module (MOD_DUAL; the profile's dual_want.tsv) or no dualSrcBlend: the second source reads as zero");
+    if (src1_used) {   // (Pocket Dock: each pixel shader named once, the first 16: the keys to add to the profile's dual_want.tsv)
+        static uint64_t seen[64]; static int ns; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; int is = 0;
+        pthread_mutex_lock(&mu); for (int q = 0; q < ns; q++) is |= seen[q] == (fs ? fs->key : 0); if (!is && ns < 64) seen[ns++] = fs ? fs->key : 0; else is = 1; pthread_mutex_unlock(&mu);
+        if (!is) VRED("a SRC1 blend factor with no dual-source module (MOD_DUAL; the profile's dual_want.tsv) or no dualSrcBlend: the second source reads as zero (fragment shader %016llx)", (unsigned long long)(fs ? fs->key : 0));
+    }
 
     PT(3);
     if (!mesh) vin_build_kept(d, sh[0], &k);
@@ -2572,6 +2719,9 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         if (x1 <= x0 || y1 <= y0) { if (g_rtl_pass && rtl_room()) VLOG("rt log draw %u: fragment %016llx not drawn: empty scissor %d,%d %dx%d", g_rtl_d++, (unsigned long long)(sh[1] ? sh[1]->key : 0), sc->x, sc->y, sc->w, sc->h); return; }   // an empty scissor: nothing drawn
         scr = (VkRect2D){{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
     }
+    { const char *pk = getenv("DM_VK_PRESENT_KEY");   // Pocket Dock diagnostic: <hex pixel key>[:<n>] records colour target n of the pass that key draws into, presented in place of the window (vka_present.c)
+      if (pk && *pk && sh[1]) { char *e; unsigned long long want = strtoull(pk, &e, 16); int n = *e == ':' ? atoi(e + 1) : 0;
+          if (want == sh[1]->key) { uint64_t vka_tex_fb_serial(int i); extern _Atomic uint64_t vka_present_pick; atomic_store(&vka_present_pick, vka_tex_fb_serial(n)); } } }
     { int xs = VKA_ENV("DM_VK_XP_SCISSOR", 0);   // experiment (wrong picture): every draw's scissor cut to xs x xs pixels, to split a pass's GPU time into per-pixel and per-draw work
       if (xs > 0) { if (scr.extent.width > (uint32_t)xs) scr.extent.width = (uint32_t)xs; if (scr.extent.height > (uint32_t)xs) scr.extent.height = (uint32_t)xs; } }
     DY_SET(sc, scr, vk.vkCmdSetScissor(g_cb, 0, 1, &scr));
@@ -3231,10 +3381,18 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     for (const char *p = sks; !skip && p && *p;) { char *e; unsigned long long k = strtoull(p, &e, 16); if (e == p) break; skip = k == sh[5]->key; p = *e == ',' ? e + 1 : e; }
     if (lg) VLOG("dispatch %llu: %016llx groups %d,%d,%d%s local %u,%u,%u shared %u flags %#x%s", di, (unsigned long long)sh[5]->key, dp->x, dp->y, dp->z, dp->ind ? " (indirect)" : "",
                  sh[5]->e->local[0], sh[5]->e->local[1], sh[5]->e->local[2], sh[5]->e->shared, sh[5]->e->flags, skip ? " SKIPPED" : "");
+    { const char *pk = getenv("DM_VK_PUSHADDR_KEY"); static _Atomic int npk;   // Pocket Dock diagnostic: the 32-bit word at the address pushed at c[24] + DM_VK_PUSHADDR_OFF (default 40) of that compute shader's dispatches
+      if (pk && *pk && strtoull(pk, NULL, 16) == sh[5]->key && atomic_fetch_add(&npk, 1) < VKA_ENV("DM_VK_PUSHADDR_N", 40)) {
+        unsigned off = (unsigned)VKA_ENV("DM_VK_PUSHADDR_OFF", 40); uint64_t a = 0; uint32_t v[4] = {0};
+        if (off + 8 <= DMSH_PUSH_BANK_SIZE) memcpy(&a, d->b.push[1] + off, 8);
+        int ok = a && cpu_read(a, v, sizeof v);
+        VLOG("pushaddr %016llx frame %llu: c24+%u = %#llx → %s %08x %08x %08x %08x (texture ID %u)", (unsigned long long)sh[5]->key, (unsigned long long)vka_frame(), off, (unsigned long long)a, ok ? "" : "(unread)", v[0], v[1], v[2], v[3], v[0] & 0xfffff); } }
     if (skip) { vka_barrier(g_cb); g_dispatches++; return; }
     if (vka_gp_active) vka_gp_note('c', sh[5]->key, 0, dp->ind ? 0 : (uint64_t)(dp->x > 0 ? dp->x : 0) * (uint64_t)(dp->y > 0 ? dp->y : 0) * (uint64_t)(dp->z > 0 ? dp->z : 0));
     vka_rw_pre(g_cb);   // DM_VK_RANGE_WATCH
     vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+    { static _Atomic int nip; if (dp->ind && atomic_load(&nip) < VKA_ENV("DM_VK_INDPEEK", 0)) { uint32_t v[3] = {0}; int ok = cpu_read(dp->ind, v, sizeof v); atomic_fetch_add(&nip, 1);   // Pocket Dock diagnostic
+        VLOG("indpeek: frame %llu %016llx args at %#llx: %s%u,%u,%u (as the CPU sees them at recording: a GPU write of an earlier submission)", (unsigned long long)vka_frame(), (unsigned long long)sh[5]->key, (unsigned long long)dp->ind, ok ? "" : "(unread) ", v[0], v[1], v[2]); } }
     if (dp->ind) vk.vkCmdDispatchIndirect(g_cb, ib, io);
     else if (dp->x > 0 && dp->y > 0 && dp->z > 0) {
         if (sb && (uint64_t)dp->x * dp->y * dp->z > ns) spill_dispatch((uint32_t)dp->x, (uint32_t)dp->y, (uint32_t)dp->z, ns);

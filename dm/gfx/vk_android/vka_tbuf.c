@@ -43,7 +43,21 @@ static void destroy_view(void *a) { vk.vkDestroyBufferView(V.dev, (VkBufferView)
 static void retire_view(VkBufferView v) { if (v) vka_after(vka_fence_last(), destroy_view, (void *)v); }
 // DM_VK_TBUF (live; A/B): 1 (default) binds buffer textures as above, 2 leaves the storage texel buffers unbound (shaders read buffer textures but write none), 0 binds none (as before)
 static int tbuf_mode(void) { return VKA_ENV("DM_VK_TBUF", 1); }
-VkBufferView vka_tbuf_view(int id, int writes) {
+// (Pocket Dock) a 32-bit integer format's float twin: the view of the image buffers' float table (vka_tex.c binding 1). A shader that loads or stores an image buffer
+// as float without a format (Ryujinx: a formatted load) moves raw bits on the console; a Vulkan R32_UINT view converts the value (227 → 227.0f) and an R32_SFLOAT one does not.
+// Cyberpunk 2077's d46bb491cd6a82d5 reads its tile counter that way, multiplies the bits by 6 and wrote 1.28 billion vertices into an indirect draw: the GPU hung
+static VkFormat float_twin(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: return VK_FORMAT_R32_SFLOAT;
+    case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: return VK_FORMAT_R32G32_SFLOAT;
+    case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: return VK_FORMAT_R32G32B32A32_SFLOAT;
+    default: return f;
+    }
+}
+static VkBufferView tbuf_view_as(int id, int writes, int fl);
+VkBufferView vka_tbuf_view(int id, int writes) { return tbuf_view_as(id, writes, 0); }
+VkBufferView vka_tbuf_view_float(int id) { return tbuf_view_as(id, 1, 1); }
+static VkBufferView tbuf_view_as(int id, int writes, int fl) {
     int mode = tbuf_mode(); if (!mode || (writes && mode == 2)) return VK_NULL_HANDLE;
     tb_t t; if (!tb_of(id, &t)) return VK_NULL_HANDLE;
     uint64_t max = V.props.limits.maxTexelBufferElements, n = t.elems < max ? t.elems : max;
@@ -56,7 +70,7 @@ VkBufferView vka_tbuf_view(int id, int writes) {
             VRED("buffer texture ID %d at %#llx: offset %#llx in its segment is not a multiple of the device's texel buffer alignment %llu: not bound", id, (unsigned long long)t.addr, (unsigned long long)off, (unsigned long long)al);
         return VK_NULL_HANDLE;
     }
-    VkFormat fmt = t.f.vk;   // (an sRGB format's raw twin: a texel buffer has no sRGB decode)
+    VkFormat fmt = fl ? float_twin(t.f.vk) : t.f.vk;   // (an sRGB format's raw twin: a texel buffer has no sRGB decode)
     VkFormatProperties fp; vk.vkGetPhysicalDeviceFormatProperties(V.pd, fmt, &fp);
     VkFormatFeatureFlags need = writes ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT : VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
     if (!(fp.bufferFeatures & need)) {

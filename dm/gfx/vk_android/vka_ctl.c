@@ -63,7 +63,7 @@ double vka_env_slow(vka_envc *c, const char *key, double def) {
 static const char *const g_restart[] = {"DM_VK_VALIDATE", "DM_VK_DRIVER", "DM_VK_HOOKDIR", "DM_VK_PLACED", "DM_VK_PREFAULT", "DM_VK_PCACHE", "DM_VK_GUEST_FPCR", "DM_VK_SHLIB", "DM_VK_SHLIB_CHECK", "DM_VK_GS_CLAIM", "DM_VK_GS_FILL", "DM_VK_SUBGROUP_PIN", "DM_VK_GPL", "DM_VK_MESH", "DM_VK_SUBGROUP_GS", "DM_VK_SHUFFLE_LDS", "DM_VK_ONE_LANE", "DM_VK_ONE_LANE_BASE", "DM_VK_ADPF", "DM_VK_ADPF_PIPELINE", "DM_VK_NANSCAN",
                                         "DM_VK_NANSCAN_STEP", "DM_VK_NANSCAN_DRAWS", "DM_VK_NANSCAN_SERIAL", "DM_VK_NANSCAN_FS", "DM_VK_WORKER",
                                         "DM_VK_WORKER_FRAMES", "DM_VK_TEST_HANG", "DM_LSFG_DLL", "DM_FPS", "NXHOST_VK_SELFTEST", "DM_CTL", "DM_VK_PREWARM", "DM_VK_PREWARM_MAX", "DM_VK_PREWARM_FILE", "DM_VK_LC_GLOBAL",
-                                        "DM_VK_PSO_ASYNC", "DM_VK_SPV_OVERRIDE", "DM_VK_TL_HOST", NULL};
+                                        "DM_VK_PSO_ASYNC", "DM_VK_SPV_OVERRIDE", "DM_VK_FS_FINITE", "DM_VK_TL_HOST", NULL};
 // Switches the replay reads again after a change (VKA_ENV, or at use); a table, so the log line can say which kind a key is
 static const char *const g_live[] = {"DM_VK_DRAW", "DM_VK_STATS", "DM_VK_HANG_S", "DM_VK_HANG_EXIT", "DM_VK_FRAME_RATE", "DM_VK_FRAME_RATE_HOLD", "DM_VK_PCACHE_SAVE_S", "DM_VK_GPL_GIVEUP", "DM_VK_GPL_PROBE", "DM_VK_PREWARM_KEEP", "DM_VK_PRETRANSFORM", "DM_VK_FSR", "DM_VK_FSR_SHARP", "DM_VK_TEX_TRACK",
                                      "DM_VK_CHUNK", "DM_VK_PASS_CLEARS", "DM_VK_PASS_KEEP", "DM_VK_DYN_FILTER", "DM_VK_PROF", "DM_VK_ROWS", "DM_VK_SYNCLOG", "DM_VK_UBWC", "DM_VK_IMG_UPGRADE", "DM_VK_DONE_LAST", "DM_VK_AFF_REPLAY", "DM_VK_AFF_ALL",
@@ -197,6 +197,8 @@ static int shot_bpp(VkFormat f) {
     switch (f) {
     case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return 4;
     case VK_FORMAT_R16G16B16A16_SFLOAT: return 8;
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return 4;   // (Pocket Dock: an HDR intermediate shown by DM_VK_PRESENT_KEY / _SERIAL)
+    case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32_UINT: return 4;   // (Pocket Dock: a depth-like R32F intermediate, grey times DM_CTL_SHOT_GAIN; its value statistics logged)
     default: return 0;
     }
 }
@@ -205,12 +207,16 @@ void vka_ctl_shot_record(VkCommandBuffer cb, vka_img *im, VkFormat fmt, int cx, 
     if (!atomic_load_explicit(&g_shot_want, memory_order_relaxed) || !im || !im->inited) return;
     atomic_store(&g_shot_want, 0);
     if (!fmt) fmt = im->f.vk;   // the window texture's format (vka_present.c present_fmt): the copy gives the bits, read in that format
+    VkImageAspectFlags asp = VK_IMAGE_ASPECT_COLOR_BIT;
+    if (im->f.vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || im->f.vk == VK_FORMAT_R16G16B16A16_SFLOAT || im->f.vk == VK_FORMAT_R32_UINT || im->f.vk == VK_FORMAT_R32_SFLOAT) fmt = im->f.vk;   // (Pocket Dock: the copy reads im's own bits: decode them in its format)
+    if ((im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && (im->f.vk == VK_FORMAT_D32_SFLOAT || im->f.vk == VK_FORMAT_D32_SFLOAT_S8_UINT)) { fmt = VK_FORMAT_R32_SFLOAT; asp = VK_IMAGE_ASPECT_DEPTH_BIT; }   // (Pocket Dock: a 32-bit depth shown by DM_VK_PRESENT_ID as R32F)
     int bpp = shot_bpp(fmt);
-    if (!bpp || im->samples != 1 || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { VLOG("ctl: screenshot: the window texture's format %d is not one the writer takes (RGBA8, BGRA8, RGB10A2, RGBA16F)", im->f.vk); return; }
+    if (!bpp || im->samples != 1 || (asp == VK_IMAGE_ASPECT_COLOR_BIT && im->aspect != VK_IMAGE_ASPECT_COLOR_BIT)) { VLOG("ctl: screenshot: the window texture's format %d is not one the writer takes (RGBA8, BGRA8, RGB10A2, RGBA16F)", im->f.vk); return; }
     if (cx < 0 || cy < 0 || cw <= 0 || ch <= 0 || (uint32_t)(cx + cw) > im->w || (uint32_t)(cy + ch) > im->h) { cx = cy = 0; cw = (int)im->w; ch = (int)im->h; }
     if (!shot_buf((VkDeviceSize)cw * ch * bpp)) { VLOG("ctl: screenshot: no host-visible buffer of %d x %d", cw, ch); return; }
     vka_barrier(cb);
-    VkBufferImageCopy r = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {cx, cy, 0}, {(uint32_t)cw, (uint32_t)ch, 1}};
+    uint32_t lay = (uint32_t)VKA_ENV("DM_CTL_SHOT_LAYER", 0); if (lay >= (im->layers ? im->layers : 1)) lay = 0;   // (Pocket Dock: which layer of an array texture)
+    VkBufferImageCopy r = {0, 0, 0, {asp, 0, lay, 1}, {cx, cy, 0}, {(uint32_t)cw, (uint32_t)ch, 1}};
     vk.vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, g_sbuf, 1, &r);
     VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
     vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
@@ -244,6 +250,12 @@ static uint8_t half8(uint16_t h) {   // an RGBA16F channel, clamped to [0, 1] an
     if (!(v > 0)) return 0; if (v >= 1) return 255;
     return (uint8_t)(powf(v, 1 / 2.2f) * 255 + 0.5f);
 }
+static uint8_t ufp8(uint32_t m, uint32_t e, int mbits) {   // an unsigned small float (B10G11R11's channels), times DM_CTL_SHOT_GAIN, clamped and gamma-encoded as half8
+    float gain; { const char *g = getenv("DM_CTL_SHOT_GAIN"); gain = g ? (float)atof(g) : 1.0f; if (!(gain > 0)) gain = 1; }   // (Pocket Dock: read at each shot, live)
+    float v = e == 0 ? (float)m / (float)(1u << mbits) / 16384.0f : e == 31 ? 1.0f : (1.0f + (float)m / (float)(1u << mbits)) * ldexpf(1.0f, (int)e - 15);
+    v *= gain; if (!(v > 0)) return 0; if (v >= 1) return 255;
+    return (uint8_t)(powf(v, 1 / 2.2f) * 255 + 0.5f);
+}
 void vka_ctl_shot_done(VkFence fence) {   // present thread, after the present's submission
     if (!g_rec_shot.on) return;
     g_rec_shot.on = 0;
@@ -253,7 +265,21 @@ void vka_ctl_shot_done(VkFence fence) {   // present thread, after the present's
     if (!rgb) { free(j); return; }
     for (int y = 0; y < h; y++) {
         int sy = g_rec_shot.flip ? h - 1 - y : y; uint8_t *d = rgb + (size_t)y * w * 3;
-        if (fmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
+        if (fmt == VK_FORMAT_R32_UINT) {   // (Pocket Dock: an index grid: non-zero texels white, statistics logged)
+            const uint32_t *s = (const uint32_t *)g_smap + (size_t)sy * w;
+            for (int x = 0; x < w; x++) { uint8_t c = s[x] ? 255 : 0; d[3 * x] = d[3 * x + 1] = d[3 * x + 2] = c; }
+            if (y == h - 1) { const uint32_t *a = (const uint32_t *)g_smap; size_t n = (size_t)w * h, nz = 0; uint32_t mx = 0; for (size_t i = 0; i < n; i++) { if (a[i]) nz++; if (a[i] > mx) mx = a[i]; }
+                VLOG("ctl: screenshot R32UI %dx%d (layer 0): non-zero %.1f%%, max %u, first words %08x %08x %08x %08x", w, h, 100.0 * nz / n, mx, a[0], n > 1 ? a[1] : 0, n > 2 ? a[2] : 0, n > 3 ? a[3] : 0); }
+        } else if (fmt == VK_FORMAT_R32_SFLOAT) {
+            const float *s = (const float *)g_smap + (size_t)sy * w;
+            const char *g = getenv("DM_CTL_SHOT_GAIN"); float gain = g ? (float)atof(g) : 1.0f; if (!(gain > 0)) gain = 1;
+            for (int x = 0; x < w; x++) { float v = s[x] * gain; uint8_t c = !(v > 0) ? 0 : v >= 1 ? 255 : (uint8_t)(powf(v, 1 / 2.2f) * 255 + 0.5f);
+                d[3 * x] = d[3 * x + 1] = d[3 * x + 2] = c; if (!isfinite(s[x])) { d[3 * x] = 255; d[3 * x + 1] = d[3 * x + 2] = 0; } }
+            if (y == h - 1) {   // statistics of the whole image
+                const float *a = (const float *)g_smap; size_t n = (size_t)w * h, nz = 0, ninf = 0; double sum = 0; float mn = INFINITY, mx = -INFINITY;
+                for (size_t i = 0; i < n; i++) { float v = a[i]; if (!isfinite(v)) { ninf++; continue; } if (v == 0) nz++; sum += v; if (v < mn) mn = v; if (v > mx) mx = v; }
+                VLOG("ctl: screenshot R32F %dx%d: min %g max %g mean %g, zeros %.1f%%, inf/nan %.1f%%", w, h, mn, mx, n > ninf ? sum / (double)(n - ninf) : 0, 100.0 * nz / n, 100.0 * ninf / n); }
+        } else if (fmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
             const uint16_t *s = (const uint16_t *)g_smap + (size_t)sy * w * 4;
             for (int x = 0; x < w; x++) {
                 uint8_t r = half8(s[4 * x]), g = half8(s[4 * x + 1]), b = half8(s[4 * x + 2]);
@@ -262,7 +288,11 @@ void vka_ctl_shot_done(VkFence fence) {   // present thread, after the present's
         } else {
             const uint8_t *s = (const uint8_t *)g_smap + (size_t)sy * w * 4;
             for (int x = 0; x < w; x++, s += 4) {
-                if (fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
+                if (fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
+                    uint32_t p; memcpy(&p, s, 4);
+                    uint8_t r = ufp8(p & 63, p >> 6 & 31, 6), g = ufp8(p >> 11 & 63, p >> 17 & 31, 6), b = ufp8(p >> 22 & 31, p >> 27 & 31, 5);
+                    d[3 * x] = swap_rb ? b : r; d[3 * x + 1] = g; d[3 * x + 2] = swap_rb ? r : b;
+                } else if (fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
                     uint32_t p; memcpy(&p, s, 4);
                     uint8_t r = (uint8_t)((p & 1023) >> 2), g = (uint8_t)((p >> 10 & 1023) >> 2), b = (uint8_t)((p >> 20 & 1023) >> 2);
                     d[3 * x] = swap_rb ? b : r; d[3 * x + 1] = g; d[3 * x + 2] = swap_rb ? r : b;

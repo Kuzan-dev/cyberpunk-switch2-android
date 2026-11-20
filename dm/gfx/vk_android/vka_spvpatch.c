@@ -1309,7 +1309,7 @@ fail:
     return -1;
 #undef FAIL
 }
-uint32_t *vka_spv_pool_fb(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_binding, uint32_t fb_set, uint32_t fb_binding, unsigned flags, uint32_t alpha_spec, size_t *out_nw, int *sites, int *early, char *err, size_t errn) {
+static uint32_t *pool_fb_one(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_binding, uint32_t fb_set, uint32_t fb_binding, unsigned flags, uint32_t alpha_spec, size_t *out_nw, int *sites, int *early, char *err, size_t errn) {
     int s0 = 0, e0 = 0; if (!sites) sites = &s0; if (!early) early = &e0;
     *sites = 0; *early = 0; if (errn) err[0] = 0;
     if (nw < 5 || w[0] != 0x07230203) { snprintf(err, errn, "not SPIR-V"); return NULL; }
@@ -1323,6 +1323,283 @@ uint32_t *vka_spv_pool_fb(const uint32_t *w, size_t nw, uint32_t set, uint32_t t
     if (r <= 0) { free(o.w); *sites = 0; return NULL; }
     *out_nw = o.n;
     return o.w;
+}
+enum { OpCompositeExtractI = 81, OpVectorShuffleI = 79 };
+// Pocket Dock: integer texels read through the sampled-image pool. The translator declares every pool image float-typed (the pool's format is unknown at build time),
+// and a shader that reads an integer texture (a stencil view: Cyberpunk 2077's lighting reads the material class from the stencil, bits >> 5 and & 31) bit-casts the
+// fetched float. On Maxwell the texel's integer is in the register the shader bit-casts; in Vulkan a float-typed fetch of a stencil / UINT view is undefined (Adreno and
+// Turnip give 0 or the integer converted), so the lighting saw no material and lit nothing. Each OpImageFetch of a pool image whose result is used only through
+// extracts / shuffles that end in OpBitcast is made through a uint-typed alias of the same binding (same index) and its uvec4 bit-cast back to the float vector.
+// Returns the rewritten module (NULL: nothing to rewrite); *nfix the fetches rewritten
+int vka_spv_int_fetch_on = 1, vka_spv_int_gather_on = 1;
+uint32_t *vka_spv_int_fetch(const uint32_t *w, size_t nw, uint32_t set, uint32_t binding, size_t *out_nw, int *nfix) {
+    *nfix = 0;
+    if (!vka_spv_int_fetch_on || nw < 5 || w[0] != 0x07230203) return NULL;
+    uint32_t bound = w[3];
+    uint32_t *op = calloc(bound, 4), *a1 = calloc(bound, 4), *a2 = calloc(bound, 4), *rty = calloc(bound, 4), *ds = malloc(bound * 4), *db = malloc(bound * 4);
+    uint8_t *bad = calloc(bound, 1), *pool = calloc(bound, 1);
+    uint32_t *par = calloc(bound, 4);
+    uint32_t *out = NULL;
+    if (!op || !a1 || !a2 || !rty || !ds || !db || !bad || !pool || !par) goto done;
+    memset(ds, 0xff, bound * 4); memset(db, 0xff, bound * 4);
+    uint32_t t_uint = 0, t_v4uint = 0; size_t first_fn = nw, first_annot = nw;
+    // image type info: OpTypeImage id → its words (dim, depth, arrayed, ms, sampled, format)
+    for (size_t i = 5; i < nw;) {
+        uint32_t o = w[i] & 0xffff, len = w[i] >> 16; if (!len || i + len > nw) goto done;
+        if (is_annot(o) && first_annot == nw) first_annot = i;
+        if (o == OpFunction && first_fn == nw) first_fn = i;
+        if (o == OpDecorate && len >= 4 && w[i + 1] < bound) { if (w[i + 2] == 34) ds[w[i + 1]] = w[i + 3]; else if (w[i + 2] == 33) db[w[i + 1]] = w[i + 3]; }
+        else if (o == OpTypeInt && len >= 4 && w[i + 2] == 32 && !w[i + 3] && !t_uint) t_uint = w[i + 1];
+        else if (o == OpTypeVector && len >= 4 && w[i + 1] < bound) { op[w[i + 1]] = o; a1[w[i + 1]] = w[i + 2]; a2[w[i + 1]] = w[i + 3]; if (t_uint && w[i + 2] == t_uint && w[i + 3] == 4 && !t_v4uint) t_v4uint = w[i + 1]; }
+        else if ((o == OpTypeImage || o == OpTypeArrayL || o == OpTypePointer || o == OpTypeFloat) && len >= 3 && w[i + 1] < bound) { op[w[i + 1]] = o; a1[w[i + 1]] = (uint32_t)i; }
+        else if (o == OpVariable && len >= 4 && w[i + 2] < bound) { op[w[i + 2]] = o; rty[w[i + 2]] = w[i + 1]; if (ds[w[i + 2]] == set && db[w[i + 2]] == binding) pool[w[i + 2]] = 1; }
+        if (i >= first_fn && len >= 3 && o != OpFunction && o != OpLabel && !no_result(o) && w[i + 2] < bound) {
+            uint32_t r = w[i + 2]; op[r] = o; rty[r] = w[i + 1];
+            if (o == OpCompositeExtractI && len >= 5) par[r] = w[i + 3];
+            else if (o == OpVectorShuffleI && len >= 5) { par[r] = w[i + 3]; if (w[i + 4] != w[i + 3] && w[i + 4] < bound) { bad[w[i + 3]] = 1; bad[w[i + 4]] = 1; } }
+            a1[r] = w[i + 3]; a2[r] = len >= 5 ? w[i + 4] : 0;
+        }
+        // uses: every id operand that is not allowed for what uses it
+        if (i >= first_fn) {
+            uint32_t k0 = no_result(o) ? 1 : 3;
+            for (uint32_t k = k0; k < len; k++) { uint32_t x = w[i + k]; if (x >= bound) continue;
+                int ok = o == OpBitcast || (o == OpCompositeExtractI && k == 3) || (o == OpVectorShuffleI && (k == 3 || k == 4));
+                if (!ok) bad[x] = 1; }
+        }
+        i += len;
+    }
+    if (!t_uint || first_fn == nw) goto done;
+    // an extract / shuffle used otherwise than allowed taints what it comes from; an extract (scalar) is allowed only into OpBitcast
+    for (int pass = 0; pass < 3; pass++) for (uint32_t r = 1; r < bound; r++) if (par[r] && par[r] < bound && bad[r]) bad[par[r]] = 1;
+    // candidates: R = OpImageFetch %v4float (OpImage (OpSampledImage (OpLoad (OpAccessChain pool idx)))) or OpLoad directly, not bad
+    uint32_t *cand_idx = calloc(bound, 4), *cand_ty = calloc(bound, 4), *cand_samp = calloc(bound, 4); int nc = 0;
+    if (!cand_idx || !cand_ty || !cand_samp) { free(cand_idx); free(cand_ty); free(cand_samp); goto done; }
+    for (uint32_t r = 1; r < bound; r++) {
+        if ((op[r] != OpImageFetch && !(op[r] == OpImageGather && vka_spv_int_gather_on)) || bad[r]) continue;
+        uint32_t im = a1[r]; if (im >= bound) continue;
+        if (op[r] == OpImageGather) { if (op[im] != OpSampledImage || a2[im] >= bound) continue; cand_samp[r] = a2[im]; im = a1[im]; }   // (Pocket Dock: a gather of the material bits, Cyberpunk's light tile classifier)
+        else if (op[im] == OpImage) { im = a1[im]; if (im >= bound || op[im] != OpSampledImage) continue; im = a1[im]; }
+        if (im >= bound || op[im] != OpLoad) continue;
+        uint32_t ptr = a1[im]; if (ptr >= bound || (op[ptr] != OpAccessChain && op[ptr] != OpInBoundsAccessChain)) continue;
+        uint32_t var = a1[ptr]; if (var >= bound || !pool[var]) continue;
+        uint32_t ity = rty[im]; if (ity >= bound || op[ity] != OpTypeImage) continue;
+        uint32_t vt = rty[r]; if (vt >= bound || op[vt] != OpTypeVector || a2[vt] != 4 || a1[vt] >= bound || op[a1[vt]] != OpTypeFloat) continue;
+        cand_idx[r] = a2[ptr]; cand_ty[r] = ity; nc++;
+    }
+    if (!nc) { free(cand_idx); free(cand_ty); free(cand_samp); goto done; }
+    // new ids: per float image type used, its uint twin, array, pointers, variable
+    uint32_t nb = bound, mk_v4u = t_v4uint ? 0 : nb++; if (!t_v4uint) t_v4uint = mk_v4u;
+    uint32_t tys[8], tu[8], arr[8], parr[8], pimg[8], var[8], tsu[8]; int nt = 0;
+    for (uint32_t r = 1; r < bound; r++) if (cand_ty[r]) { int k = 0; while (k < nt && tys[k] != cand_ty[r]) k++;
+        if (k == nt) { if (nt == 8) { cand_ty[r] = 0; continue; } tys[nt] = cand_ty[r]; tu[nt] = nb++; arr[nt] = nb++; parr[nt] = nb++; pimg[nt] = nb++; var[nt] = nb++; tsu[nt] = nb++; nt++; } }
+    // the pool variable's array length: from the first pool variable of an image type (OpTypeArray %img %len)
+    uint32_t alen = 0; for (uint32_t v = 1; v < bound && !alen; v++) if (pool[v]) { uint32_t pt = rty[v]; if (pt < bound && op[pt] == OpTypePointer) { const uint32_t *p = w + a1[pt]; uint32_t at = p[3]; if (at < bound && op[at] == OpTypeArrayL) alen = w[a1[at] + 3]; } }
+    if (!alen) { free(cand_idx); free(cand_ty); free(cand_samp); goto done; }
+    vec_t o = {0};
+    if (!put_n(&o, w, 5)) goto fail;
+    for (size_t i = 5; i < nw;) {
+        uint32_t oc = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *in = w + i;
+        if (i == first_annot) for (int k = 0; k < nt; k++) { uint32_t x[] = {4u << 16 | OpDecorate, var[k], 34, set, 4u << 16 | OpDecorate, var[k], 33, binding}; if (!put_n(&o, x, 8)) goto fail; }
+        if (i == first_fn) {
+            if (mk_v4u) { uint32_t x[] = {4u << 16 | OpTypeVector, mk_v4u, t_uint, 4}; if (!put_n(&o, x, 4)) goto fail; }
+            for (int k = 0; k < nt; k++) { const uint32_t *ti = w + a1[tys[k]];   // OpTypeImage %id %sampled_type dim depth arrayed ms sampled format [access]
+                uint32_t x[] = {9u << 16 | OpTypeImage, tu[k], t_uint, ti[3], ti[4], ti[5], ti[6], ti[7], ti[8],
+                                4u << 16 | OpTypeArrayL, arr[k], tu[k], alen, 4u << 16 | OpTypePointer, parr[k], SCUniformConstant, arr[k],
+                                4u << 16 | OpTypePointer, pimg[k], SCUniformConstant, tu[k], 4u << 16 | OpVariable, parr[k], var[k], SCUniformConstant,
+                                3u << 16 | OpTypeSampledImage, tsu[k], tu[k]};
+                if (!put_n(&o, x, sizeof x / 4)) goto fail; }
+        }
+        if (oc == OpImageGather && len >= 6 && in[2] < bound && cand_ty[in[2]]) {   // OpImageGather %v4f %r %sampledimage %coord %component [operands]
+            uint32_t r = in[2]; int k = 0; while (tys[k] != cand_ty[r]) k++;
+            uint32_t p = nb++, l = nb++, si = nb++, f = nb++;
+            uint32_t x[] = {5u << 16 | OpAccessChain, pimg[k], p, var[k], cand_idx[r], 4u << 16 | OpLoad, tu[k], l, p, 5u << 16 | OpSampledImage, tsu[k], si, l, cand_samp[r]};
+            if (!put_n(&o, x, 14) || !put(&o, len << 16 | OpImageGather) || !put(&o, t_v4uint) || !put(&o, f) || !put(&o, si) || !put_n(&o, in + 4, len - 4)) goto fail;
+            uint32_t y[] = {4u << 16 | OpBitcast, in[1], r, f}; if (!put_n(&o, y, 4)) goto fail;
+            (*nfix)++; i += len; continue;
+        }
+        if (oc == OpImageFetch && len >= 5 && in[2] < bound && cand_ty[in[2]]) {
+            uint32_t r = in[2]; int k = 0; while (tys[k] != cand_ty[r]) k++;
+            uint32_t p = nb++, l = nb++, f = nb++;
+            uint32_t x[] = {5u << 16 | OpAccessChain, pimg[k], p, var[k], cand_idx[r], 4u << 16 | OpLoad, tu[k], l, p};
+            if (!put_n(&o, x, 9) || !put(&o, len << 16 | OpImageFetch) || !put(&o, t_v4uint) || !put(&o, f) || !put(&o, l) || !put_n(&o, in + 4, len - 4)) goto fail;
+            uint32_t y[] = {4u << 16 | OpBitcast, in[1], r, f}; if (!put_n(&o, y, 4)) goto fail;
+            (*nfix)++; i += len; continue;
+        }
+        if (!put_n(&o, in, len)) goto fail;
+        i += len;
+    }
+    o.w[3] = nb; *out_nw = o.n; out = o.w;
+    free(cand_idx); free(cand_ty); free(cand_samp); goto done;
+fail:
+    free(o.w); free(cand_idx); free(cand_ty); free(cand_samp); out = NULL; *nfix = 0;
+done:
+    free(op); free(a1); free(a2); free(rty); free(ds); free(db); free(bad); free(pool); free(par);
+    return out;
+}
+
+// Pocket Dock: integer texels written through the storage-image table. The translator types the table's images float (unknown format) and a shader that stores integer
+// bits (Cyberpunk 2077's luminance histogram 677faa8da0386faa: counts written as uintBitsToFloat into an integer texture) writes floats whose bits are small integers, that
+// is denormals: the GPU flushes them (or converts them) and the histogram read back as zeros (exposure stuck at its maximum). Each OpImageWrite into a table image whose texel
+// is a composite of bit-casts from integers (or one bit-cast of an integer vector) is made through a uint-typed alias of the same binding (same index), with the uvec4 of
+// those bits. Returns the rewritten module (NULL: nothing to rewrite); *nfix the writes rewritten
+static int k_allint(const uint32_t *w, size_t i, uint32_t len, const uint8_t *intv) { for (uint32_t k = 3; k < len; k++) if (intv[w[i + k]] != 1) return 0; return 1; }   // (every component an integer bit-cast)
+int vka_spv_int_store_on = 1, vka_spv_int_store_last;
+uint32_t *vka_spv_int_store(const uint32_t *w, size_t nw, uint32_t set, uint32_t binding, size_t *out_nw, int *nfix) {
+    *nfix = 0;
+    if (!vka_spv_int_store_on || nw < 5 || w[0] != 0x07230203) return NULL;
+    uint32_t bound = w[3];
+    uint32_t *op = calloc(bound, 4), *a1 = calloc(bound, 4), *rty = calloc(bound, 4), *ds = malloc(bound * 4), *db = malloc(bound * 4), *cidx = calloc(bound, 4), *cty = calloc(bound, 4);
+    uint8_t *pool = calloc(bound, 1), *intv = calloc(bound, 1);   // intv: a value that is a bit-cast of an integer (or a composite of such)
+    uint32_t *out = NULL; vec_t o = {0};
+    if (!op || !a1 || !rty || !ds || !db || !cidx || !cty || !pool || !intv) goto done;
+    memset(ds, 0xff, bound * 4); memset(db, 0xff, bound * 4);
+    uint32_t t_uint = 0, t_v4uint = 0, t_int = 0; size_t first_fn = nw, first_annot = nw;
+    uint8_t *isint = calloc(bound, 1); if (!isint) goto done;   // types: an integer scalar or vector type
+    for (size_t i = 5; i < nw;) {
+        uint32_t oc = w[i] & 0xffff, len = w[i] >> 16; if (!len || i + len > nw) { free(isint); goto done; }
+        if (is_annot(oc) && first_annot == nw) first_annot = i;
+        if (oc == OpFunction && first_fn == nw) first_fn = i;
+        if (oc == OpDecorate && len >= 4 && w[i + 1] < bound) { if (w[i + 2] == 34) ds[w[i + 1]] = w[i + 3]; else if (w[i + 2] == 33) db[w[i + 1]] = w[i + 3]; }
+        else if (oc == OpTypeInt && len >= 4 && w[i + 1] < bound) { isint[w[i + 1]] = 1; if (w[i + 2] == 32 && !w[i + 3] && !t_uint) t_uint = w[i + 1]; if (w[i + 2] == 32 && w[i + 3] && !t_int) t_int = w[i + 1]; }
+        else if (oc == OpTypeVector && len >= 4 && w[i + 1] < bound) { op[w[i + 1]] = oc; a1[w[i + 1]] = w[i + 2]; if (w[i + 2] < bound && isint[w[i + 2]]) isint[w[i + 1]] = 1; if (t_uint && w[i + 2] == t_uint && w[i + 3] == 4 && !t_v4uint) t_v4uint = w[i + 1]; }
+        else if ((oc == OpTypeImage || oc == OpTypeArrayL || oc == OpTypePointer) && len >= 3 && w[i + 1] < bound) { op[w[i + 1]] = oc; a1[w[i + 1]] = (uint32_t)i; }
+        else if (oc == OpVariable && len >= 4 && w[i + 2] < bound) { op[w[i + 2]] = oc; rty[w[i + 2]] = w[i + 1]; if (ds[w[i + 2]] == set && db[w[i + 2]] == binding) pool[w[i + 2]] = 1; }
+        else if ((oc == 43 /* OpConstant */ || oc == 46 /* OpConstantNull */) && len >= 3 && w[i + 2] < bound && i < first_fn) intv[w[i + 2]] = 2;   // (a constant: its bits as they are)
+        if (i >= first_fn && len >= 3 && oc != OpFunction && oc != OpLabel && !no_result(oc) && w[i + 2] < bound) {
+            uint32_t r = w[i + 2]; op[r] = oc; rty[r] = w[i + 1]; a1[r] = len >= 4 ? w[i + 3] : 0;
+            if (oc == OpAccessChain || oc == OpInBoundsAccessChain) { if (len >= 5) cidx[r] = w[i + 4]; }
+            if (oc == OpBitcast && len >= 4 && w[i + 3] < bound && rty[w[i + 3]] < bound && isint[rty[w[i + 3]]]) intv[r] = 1;
+            // (Pocket Dock: a constant component counts too, as long as one is an integer bit-cast: Cyberpunk 2077's light grid writer cf0425a3248cd4ff stores
+            // vec4(intBitsToFloat(light index), 0.0, 0.0, 0.0) into its R32UI grid, and the light grid stayed zero: no local light anywhere)
+            if (oc == OpCompositeConstruct && len >= 4) { int all = 1, one = 0; for (uint32_t k = 3; k < len; k++) { if (w[i + k] >= bound) { all = 0; continue; } if (intv[w[i + k]] == 1) one = 1; else if (intv[w[i + k]] != 2) all = 0; } intv[r] = (uint8_t)(all && one ? (k_allint(w, i, len, intv) ? 1 : 3) : 0); }
+        }
+        i += len;
+    }
+    free(isint);
+    if (!t_uint || first_fn == nw) goto done;
+    // candidates: OpImageWrite %img %coord %texel where %img = OpLoad (OpAccessChain pool idx) of a float image and %texel an integer bit pattern
+    int nc = 0; uint32_t tys[4] = {0}; int nt = 0;
+    for (size_t i = first_fn; i < nw;) {
+        uint32_t oc = w[i] & 0xffff, len = w[i] >> 16; if (!len) break;
+        if (oc == OpImageWrite && len >= 4 && w[i + 1] < bound && w[i + 3] < bound && (intv[w[i + 3]] == 1 || (intv[w[i + 3]] == 3 && w[i + 1] < bound && rty[w[i + 1]] < bound && op[rty[w[i + 1]]] == OpTypeImage && w[a1[rty[w[i + 1]]] + 5] == 1))) {   // (3: integer bits with constant components, only into an arrayed image: the light grid)
+            uint32_t im = w[i + 1], ptr = op[im] == OpLoad ? a1[im] : 0;
+            if (ptr && ptr < bound && (op[ptr] == OpAccessChain || op[ptr] == OpInBoundsAccessChain) && a1[ptr] < bound && pool[a1[ptr]] && rty[im] < bound && op[rty[im]] == OpTypeImage) {
+                uint32_t ity = rty[im]; int k = 0; while (k < nt && tys[k] != ity) k++;
+                if (k == nt && nt < 4) tys[nt++] = ity;
+                if (k < nt) { cty[im] = ity; nc++; }
+            }
+        }
+        i += len;
+    }
+    if (!nc) goto done;
+    uint32_t alen = 0; for (uint32_t v = 1; v < bound && !alen; v++) if (pool[v]) { uint32_t pt = rty[v]; if (pt < bound && op[pt] == OpTypePointer) { const uint32_t *pp = w + a1[pt]; uint32_t at = pp[3]; if (at < bound && op[at] == OpTypeArrayL) alen = w[a1[at] + 3]; } }
+    if (!alen) goto done;
+    uint32_t nb = bound, mk_v4u = t_v4uint ? 0 : nb++; if (!t_v4uint) t_v4uint = mk_v4u;
+    uint32_t tu[4], arr[4], parr[4], pimg[4], var[4];
+    for (int k = 0; k < nt; k++) { tu[k] = nb++; arr[k] = nb++; parr[k] = nb++; pimg[k] = nb++; var[k] = nb++; }
+    if (!put_n(&o, w, 5)) goto fail;
+    for (size_t i = 5; i < nw;) {
+        uint32_t oc = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *in = w + i;
+        if (i == first_annot) for (int k = 0; k < nt; k++) { uint32_t x[] = {4u << 16 | OpDecorate, var[k], 34, set, 4u << 16 | OpDecorate, var[k], 33, binding, 3u << 16 | OpDecorate, var[k], 25 /* NonReadable */}; if (!put_n(&o, x, 11)) goto fail; }
+        if (i == first_fn) {
+            if (mk_v4u) { uint32_t x[] = {4u << 16 | OpTypeVector, mk_v4u, t_uint, 4}; if (!put_n(&o, x, 4)) goto fail; }
+            for (int k = 0; k < nt; k++) { const uint32_t *ti = w + a1[tys[k]];   // OpTypeImage %id %sampled_type dim depth arrayed ms sampled format [access]
+                uint32_t x[] = {9u << 16 | OpTypeImage, tu[k], t_uint, ti[3], ti[4], ti[5], ti[6], ti[7], ti[8],
+                                4u << 16 | OpTypeArrayL, arr[k], tu[k], alen, 4u << 16 | OpTypePointer, parr[k], SCUniformConstant, arr[k],
+                                4u << 16 | OpTypePointer, pimg[k], SCUniformConstant, tu[k], 4u << 16 | OpVariable, parr[k], var[k], SCUniformConstant};
+                if (!put_n(&o, x, sizeof x / 4)) goto fail; }
+        }
+        if (oc == OpImageWrite && len >= 4 && in[1] < bound && cty[in[1]]) {
+            uint32_t im = in[1], ptr = a1[im]; int k = 0; while (tys[k] != cty[im]) k++;
+            uint32_t p = nb++, l = nb++, b = nb++;
+            uint32_t x[] = {5u << 16 | OpAccessChain, pimg[k], p, var[k], cidx[ptr], 4u << 16 | OpLoad, tu[k], l, p, 4u << 16 | OpBitcast, t_v4uint, b, in[3]};
+            if (!put_n(&o, x, 13) || !put(&o, len << 16 | OpImageWrite) || !put(&o, l) || !put(&o, in[2]) || !put(&o, b) || !put_n(&o, in + 4, len - 4)) goto fail;
+            (*nfix)++; i += len; continue;
+        }
+        if (!put_n(&o, in, len)) goto fail;
+        i += len;
+    }
+    o.w[3] = nb; *out_nw = o.n; out = o.w; o.w = NULL;
+fail:
+    free(o.w); if (!out) *nfix = 0;
+done:
+    free(op); free(a1); free(rty); free(ds); free(db); free(cidx); free(cty); free(pool); free(intv);
+    return out;
+}
+
+// Pocket Dock: the texture pool's reads (binding tex_binding, bitmap fb_binding) and then the storage-image table's (set `set` binding 2, vk_android_build.py img_pool; bitmap
+// fb_binding + 1, vka_tex.c PFB_IBYTES): a texture a shader writes through the image table by ID (Cyberpunk 2077's frame into the window textures) is reported as well.
+// The second pass never adds early tests (an image access is a memory write or read the first pass weighed); a refusal of it keeps the first pass's module
+// Pocket Dock: the storage-image table moved out of the pool's set (Qualcomm's driver never lets shaders write a storage image or buffer that shares a set with the
+// 2^20-entry sampled-image array; Turnip does): every variable at (set `set`, binding 2) is moved to (vka_spv_img_set, vka_spv_img_binding) when vka_spv_img_set != set
+uint32_t vka_spv_img_set = 1, vka_spv_img_binding = 2, vka_spv_ibuf_set = 0xffffffffu, vka_spv_ibuf_binding = 0, vka_spv_ibuf_float_binding = 0xffffffffu;   // (ibuf: ~0 = binding vka_spv_img_binding + 1 of vka_spv_img_set)
+static uint32_t *img_rebind(const uint32_t *w, size_t nw, uint32_t set) {
+    if (vka_spv_img_set == set || nw < 5) return NULL;
+    uint32_t bound = w[3]; uint32_t *ds = malloc(bound * 4), *db = malloc(bound * 4); if (!ds || !db) { free(ds); free(db); return NULL; }
+    memset(ds, 0xff, bound * 4); memset(db, 0xff, bound * 4);
+    // (Pocket Dock) an image buffer variable whose image type is float with an unknown format goes to the float table (vka_spv_ibuf_float_binding, vka_tex.c binding 1):
+    // types: OpTypeFloat (22), OpTypeImage (25: sampled type, dim 5 = Buffer, format word 8 = 0), OpTypeArray (28) / OpTypeRuntimeArray (29), OpTypePointer (32), OpVariable (59)
+    uint8_t *fk = calloc(bound, 1);   // 1 float type, 2 float unknown-format buffer image, 3 array / pointer of one, 4 a variable of one
+    for (size_t i = 5; fk && i < nw;) { uint32_t op = w[i] & 0xffff, len = w[i] >> 16; if (!len) break;
+        if (op == 71 && len >= 4 && w[i + 1] < bound) { if (w[i + 2] == 34) ds[w[i + 1]] = w[i + 3]; else if (w[i + 2] == 33) db[w[i + 1]] = w[i + 3]; }
+        else if (op == 22 && len >= 3 && w[i + 1] < bound) fk[w[i + 1]] = 1;
+        else if (op == 25 && len >= 9 && w[i + 1] < bound && w[i + 2] < bound && fk[w[i + 2]] == 1 && w[i + 3] == 5 && w[i + 8] == 0) fk[w[i + 1]] = 2;
+        else if ((op == 28 || op == 29) && len >= 3 && w[i + 1] < bound && w[i + 2] < bound && (fk[w[i + 2]] == 2 || fk[w[i + 2]] == 3)) fk[w[i + 1]] = 3;
+        else if (op == 32 && len >= 4 && w[i + 1] < bound && w[i + 3] < bound && (fk[w[i + 3]] == 2 || fk[w[i + 3]] == 3)) fk[w[i + 1]] = 3;
+        else if (op == 59 && len >= 4 && w[i + 1] < bound && w[i + 2] < bound && w[i + 2] < bound && fk[w[i + 1]] == 3) fk[w[i + 2]] = 4;
+        i += len; }
+    if (!fk) for (size_t i = 5; i < nw;) { uint32_t op = w[i] & 0xffff, len = w[i] >> 16; if (!len) break;
+        if (op == 71 && len >= 4 && w[i + 1] < bound) { if (w[i + 2] == 34) ds[w[i + 1]] = w[i + 3]; else if (w[i + 2] == 33) db[w[i + 1]] = w[i + 3]; }
+        i += len; }
+    uint32_t *o = NULL; int any = 0;
+    // (binding 3, the image buffers' table, goes to binding vka_spv_img_binding + 1 of the same set)
+    for (uint32_t id = 0; id < bound && !any; id++) any = ds[id] == set && (db[id] == 2 || db[id] == 3);
+    if (any && (o = malloc(nw * 4))) {
+        memcpy(o, w, nw * 4);
+        for (size_t i = 5; i < nw;) { uint32_t op = o[i] & 0xffff, len = o[i] >> 16; if (!len) break;
+            if (op == 71 && len >= 4 && o[i + 1] < bound && ds[o[i + 1]] == set && (db[o[i + 1]] == 2 || db[o[i + 1]] == 3)) {
+                int ib = db[o[i + 1]] == 3; uint32_t ns = ib && vka_spv_ibuf_set != 0xffffffffu ? vka_spv_ibuf_set : vka_spv_img_set;
+                uint32_t nb = !ib ? vka_spv_img_binding : vka_spv_ibuf_set != 0xffffffffu ? vka_spv_ibuf_binding : vka_spv_img_binding + 1;
+                if (ib && vka_spv_ibuf_set != 0xffffffffu && vka_spv_ibuf_float_binding != 0xffffffffu && fk && fk[o[i + 1]] == 4) nb = vka_spv_ibuf_float_binding;
+                if (o[i + 2] == 34) o[i + 3] = ns; else if (o[i + 2] == 33) o[i + 3] = nb; }
+            i += len; }
+    }
+    free(ds); free(db); free(fk); return o;
+}
+static uint32_t *pool_fb_inner(const uint32_t *w0, size_t nw, uint32_t set, uint32_t tex_binding, uint32_t fb_set, uint32_t fb_binding, unsigned flags, uint32_t alpha_spec, size_t *out_nw, int *sites, int *early, char *err, size_t errn) {
+    uint32_t *rb = img_rebind(w0, nw, set); const uint32_t *w = rb ? rb : w0;
+    uint32_t iset = rb ? vka_spv_img_set : set, ibind = rb ? vka_spv_img_binding : 2;
+    size_t n1 = 0; int s1 = 0, e1 = 0;
+    uint32_t *a = pool_fb_one(w, nw, set, tex_binding, fb_set, fb_binding, flags, alpha_spec, &n1, &s1, &e1, err, errn);
+    if (!a && errn && err[0]) {   // (the first pass refused: as before, but a moved image table still needs the moved module)
+        if (sites) *sites = 0; if (early) *early = 0;
+        if (rb) { *out_nw = nw; err[0] = 0; return rb; }
+        return NULL; }
+    size_t n2 = 0; int s2 = 0, e2 = 0; char err2[160] = "";
+    uint32_t *b = pool_fb_one(a ? a : w, a ? n1 : nw, iset, ibind, fb_set, fb_binding + 1, flags & ~(unsigned)VKA_PFB_EARLY, alpha_spec, &n2, &s2, &e2, err2, sizeof err2);
+    if (b) { free(a); a = b; n1 = n2; s1 += s2; }
+    if (!a && rb) { a = rb; n1 = nw; rb = NULL; }
+    free(rb);
+    if (sites) *sites = s1; if (early) *early = e1;
+    if (a) *out_nw = n1;
+    return a;
+}
+
+// (the integer fetches rewritten first, vka_spv_int_fetch: the pool reads it adds are reported like the others)
+uint32_t *vka_spv_pool_fb(const uint32_t *w0, size_t nw, uint32_t set, uint32_t tex_binding, uint32_t fb_set, uint32_t fb_binding, unsigned flags, uint32_t alpha_spec, size_t *out_nw, int *sites, int *early, char *err, size_t errn) {
+    // (the integer stores through the storage-image table first, at set `set` binding 2 before img_rebind moves it; then the integer fetches)
+    size_t ns = 0; int nst = 0; uint32_t *isx = vka_spv_int_store(w0, nw, set, 2, &ns, &nst);
+    vka_spv_int_store_last = nst;
+    const uint32_t *w = isx ? isx : w0; size_t n = isx ? ns : nw;
+    size_t n1 = 0; int nf = 0; uint32_t *ifx = vka_spv_int_fetch(w, n, set, tex_binding, &n1, &nf);
+    const uint32_t *w2 = ifx ? ifx : w; size_t n2 = ifx ? n1 : n;
+    uint32_t *r = pool_fb_inner(w2, n2, set, tex_binding, fb_set, fb_binding, flags, alpha_spec, out_nw, sites, early, err, errn);
+    if (r) { free(ifx); free(isx); return r; }
+    if (!ifx && !isx) return NULL;
+    if (errn) err[0] = 0;
+    if (sites) *sites = 0; if (early) *early = 0;
+    if (ifx) { free(isx); *out_nw = n1; return ifx; }
+    *out_nw = ns; return isx;
 }
 
 // vka_spv_input_remap: a pixel shader drawn behind another stage than the one it was made for. A depth-only prepass whose own mesh modules Qualcomm's driver draws wrong
@@ -1435,4 +1712,131 @@ oom:
 fail:
     free(loc); free(ptr_sc); free(ptr_to); free(var_ty); free(kind); free(o.w);
     return NULL;
+}
+
+// Pocket Dock: a pixel shader's outputs made finite. Each OpStore into an Output variable of float or float-vector type (directly, or through an access chain to one
+// of its float components) stores the value with every NaN or infinite component replaced by 0 (OpIsNan | OpIsInf -> OpSelect). Cyberpunk 2077: in some runs the
+// first frame of play writes infinities into the light buffer (sky GI c746b86a7c430b3c and fog 53c8ba46ed9e6078, a dynamic-resolution change), a history keeps them
+// and the picture burns white for good (logs nan1 / nan2, 2026-11-19). Returns the rewritten module (NULL: nothing to rewrite); *nfix the stores rewritten
+uint32_t *vka_spv_finite_out(const uint32_t *w, size_t nw, float maxv, size_t *out_nw, int *nfix) {   // (maxv > 0: components above it store maxv)
+    enum { tBool = 20, tFloat = 22, tVec = 23, tPtr = 32, cConst = 43, cComp = 44, oFunc = 54, oVar = 59, oStore = 62, oAC = 65, oIBAC = 66, oIsNan = 156, oIsInf = 157,
+           oOr = 166, oSel = 169, oFOGT = 186, scOut = 3 };
+    *nfix = 0;
+    if (nw < 5 || w[0] != 0x07230203) return NULL;
+    uint32_t bound = w[3];
+    uint32_t *vn = calloc(bound, 4), *pt = calloc(bound, 4), *ofv = calloc(bound, 4);   // vn: float type 1 / float vector n; pt: pointer -> pointee; ofv: Output pointer value -> its pointee type
+    uint32_t *out = NULL; vec_t o = {0};
+    if (!vn || !pt || !ofv) goto done;
+    uint32_t t_f = 0, t_b = 0, bvec[5] = {0}, fvec[5] = {0}; size_t first_fn = nw;
+    uint8_t *ptout = calloc(bound, 1); if (!ptout) goto done;
+    for (size_t i = 5; i < nw;) {
+        uint32_t oc = w[i] & 0xffff, len = w[i] >> 16; if (!len || i + len > nw) { free(ptout); goto done; }
+        if (oc == oFunc && first_fn == nw) first_fn = i;
+        if (oc == tFloat && len >= 3 && w[i + 2] == 32 && w[i + 1] < bound) { if (!t_f) t_f = w[i + 1]; if (w[i + 1] == t_f) vn[w[i + 1]] = 1; }
+        else if (oc == tBool && len >= 2) t_b = w[i + 1];
+        else if (oc == tVec && len >= 4 && w[i + 1] < bound && w[i + 3] <= 4) {
+            if (t_f && w[i + 2] == t_f) { vn[w[i + 1]] = w[i + 3]; if (!fvec[w[i + 3]]) fvec[w[i + 3]] = w[i + 1]; }
+            else if (t_b && w[i + 2] == t_b && !bvec[w[i + 3]]) bvec[w[i + 3]] = w[i + 1]; }
+        else if (oc == tPtr && len >= 4 && w[i + 1] < bound) { pt[w[i + 1]] = w[i + 3]; ptout[w[i + 1]] = w[i + 2] == scOut; }
+        else if (oc == oVar && len >= 4 && w[i + 2] < bound && w[i + 1] < bound && ptout[w[i + 1]] && w[i + 3] == scOut) ofv[w[i + 2]] = pt[w[i + 1]];
+        else if ((oc == oAC || oc == oIBAC) && i >= first_fn && len >= 4 && w[i + 2] < bound && w[i + 1] < bound && w[i + 3] < bound && ofv[w[i + 3]] && ptout[w[i + 1]]) ofv[w[i + 2]] = pt[w[i + 1]];
+        i += len;
+    }
+    free(ptout);
+    if (!t_f || first_fn == nw) goto done;
+    // which widths are stored (to declare only the types and constants needed)
+    int need[5] = {0}, nc = 0;
+    for (size_t i = first_fn; i < nw;) { uint32_t oc = w[i] & 0xffff, len = w[i] >> 16; if (!len) break;
+        if (oc == oStore && len >= 3 && w[i + 1] < bound && ofv[w[i + 1]] && ofv[w[i + 1]] < bound && vn[ofv[w[i + 1]]]) { need[vn[ofv[w[i + 1]]]] = 1; nc++; }
+        i += len; }
+    if (!nc) goto done;
+    uint32_t nb = bound, mk_b = t_b ? 0 : nb++; if (!t_b) t_b = mk_b;
+    uint32_t mk_bv[5] = {0}, zero = nb++, zv[5] = {0}, mx = maxv > 0 ? nb++ : 0, mxv[5] = {0};
+    for (int k = 2; k <= 4; k++) if (need[k]) { if (!bvec[k]) bvec[k] = mk_bv[k] = nb++; zv[k] = nb++; if (mx) mxv[k] = nb++; }
+    if (!put_n(&o, w, 5)) goto fail;
+    for (size_t i = 5; i < nw;) {
+        uint32_t oc = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *in = w + i;
+        if (i == first_fn) {
+            if (mk_b) { uint32_t x[] = {2u << 16 | tBool, mk_b}; if (!put_n(&o, x, 2)) goto fail; }
+            { uint32_t x[] = {4u << 16 | cConst, t_f, zero, 0}; if (!put_n(&o, x, 4)) goto fail; }
+            if (mx) { uint32_t fb; memcpy(&fb, &maxv, 4); uint32_t x[] = {4u << 16 | cConst, t_f, mx, fb}; if (!put_n(&o, x, 4)) goto fail; }
+            for (int k = 2; k <= 4; k++) if (need[k]) {
+                if (mk_bv[k]) { uint32_t x[] = {4u << 16 | tVec, mk_bv[k], t_b, (uint32_t)k}; if (!put_n(&o, x, 4)) goto fail; }
+                if (!put(&o, (uint32_t)(3 + k) << 16 | cComp) || !put(&o, fvec[k]) || !put(&o, zv[k])) goto fail;
+                for (int c = 0; c < k; c++) if (!put(&o, zero)) goto fail;
+                if (mx) { if (!put(&o, (uint32_t)(3 + k) << 16 | cComp) || !put(&o, fvec[k]) || !put(&o, mxv[k])) goto fail; for (int c = 0; c < k; c++) if (!put(&o, mx)) goto fail; } }
+        }
+        if (oc == oStore && len >= 3 && in[1] < bound && ofv[in[1]] && ofv[in[1]] < bound && vn[ofv[in[1]]]) {
+            uint32_t ty = ofv[in[1]], k = vn[ty], bt = k == 1 ? t_b : bvec[k], z = k == 1 ? zero : zv[k];
+            uint32_t a = nb++, b = nb++, c = nb++, v = nb++;
+            uint32_t x[] = {4u << 16 | oIsNan, bt, a, in[2], 4u << 16 | oIsInf, bt, b, in[2], 5u << 16 | oOr, bt, c, a, b, 6u << 16 | oSel, ty, v, c, z, in[2]};
+            if (!put_n(&o, x, sizeof x / 4)) goto fail;
+            if (mx) { uint32_t m = k == 1 ? mx : mxv[k], g = nb++, v2 = nb++;   // (above maxv: maxv; a NaN already became 0)
+                      uint32_t y[] = {5u << 16 | oFOGT, bt, g, v, m, 6u << 16 | oSel, ty, v2, g, m, v}; if (!put_n(&o, y, sizeof y / 4)) goto fail; v = v2; }
+            if (!put(&o, in[0]) || !put(&o, in[1]) || !put(&o, v) || !put_n(&o, in + 3, len - 3)) goto fail;
+            (*nfix)++; i += len; continue;
+        }
+        if (!put_n(&o, in, len)) goto fail;
+        i += len;
+    }
+    o.w[3] = nb; *out_nw = o.n; out = o.w; o.w = NULL;
+fail:
+    free(o.w); if (!out) *nfix = 0;
+done:
+    free(vn); free(pt); free(ofv);
+    return out;
+}
+
+// Pocket Dock: a uniform's float components scaled where the shader loads them. Each OpLoad of a float through OpAccessChain %var <c0> <c1> <c2> whose variable is
+// decorated Binding `binding` and whose constant indices are 0, `vec`, and a component in `mask` (bit c: component c) is followed by OpFMul with `factor`, its uses
+// taking the product. Cyberpunk 2077's tonemap e6033950bfef58e9 adds bloom · c9[0].xyz to scene · c9[0].w: the DLSS stand-in's gain lifts the scene only, so the
+// bloom kept the dark world's weight (vka_shader.c ub_scale, profile bloom_scale). NULL: nothing rewritten; *nfix the loads scaled
+uint32_t *vka_spv_ub_scale(const uint32_t *w, size_t nw, uint32_t binding, uint32_t vec, uint32_t mask, float factor, size_t *out_nw, int *nfix) {
+    enum { tFloat = 22, cConst = 43, oFunc = 54, oVar = 59, oLoad = 61, oAC = 65, oIBAC = 66, oDec = 71, oFMul = 133, decBinding = 33 };
+    *nfix = 0;
+    if (nw < 5 || w[0] != 0x07230203) return NULL;
+    uint32_t bound = w[3];
+    uint32_t *cval = calloc(bound, 4), *ac = calloc(bound, 4); uint8_t *isc = calloc(bound, 1), *bvar = calloc(bound, 1), *isf = calloc(bound, 1);
+    uint32_t *out = NULL; vec_t o = {0}; uint32_t t_f = 0; size_t first_fn = nw;
+    if (!cval || !ac || !isc || !bvar || !isf) goto done;
+    uint8_t *dec = calloc(bound, 1); if (!dec) goto done;
+    for (size_t i = 5; i < nw;) {
+        uint32_t oc = w[i] & 0xffff, len = w[i] >> 16; if (!len || i + len > nw) { free(dec); goto done; }
+        if (oc == oFunc && first_fn == nw) first_fn = i;
+        if (oc == oDec && len >= 4 && w[i + 2] == decBinding && w[i + 3] == binding && w[i + 1] < bound) dec[w[i + 1]] = 1;
+        else if (oc == tFloat && len >= 3 && w[i + 2] == 32 && w[i + 1] < bound) { if (!t_f) t_f = w[i + 1]; isf[w[i + 1]] = 1; }
+        else if (oc == cConst && len >= 4 && w[i + 2] < bound) { isc[w[i + 2]] = 1; cval[w[i + 2]] = w[i + 3]; }
+        else if (oc == oVar && len >= 4 && w[i + 2] < bound && dec[w[i + 2]]) bvar[w[i + 2]] = 1;
+        else if ((oc == oAC || oc == oIBAC) && len == 7 && w[i + 2] < bound && w[i + 3] < bound && bvar[w[i + 3]]) {
+            uint32_t a = w[i + 4], b = w[i + 5], c = w[i + 6];
+            if (a < bound && b < bound && c < bound && isc[a] && isc[b] && isc[c] && cval[a] == 0 && cval[b] == vec && cval[c] < 32 && (mask >> cval[c] & 1)) ac[w[i + 2]] = 1;
+        }
+        i += len;
+    }
+    free(dec);
+    if (!t_f || first_fn == nw) goto done;
+    int n = 0;
+    for (size_t i = first_fn; i < nw;) { uint32_t oc = w[i] & 0xffff, len = w[i] >> 16; if (!len) break; if (oc == oLoad && len >= 4 && w[i + 3] < bound && ac[w[i + 3]] && w[i + 1] < bound && isf[w[i + 1]]) n++; i += len; }
+    if (!n) goto done;
+    // renaming: the load gets a new id, the product takes the load's old id (its uses stay)
+    uint32_t nb = bound, kf = nb++; uint32_t fb; memcpy(&fb, &factor, 4);
+    if (!put_n(&o, w, 5)) goto fail;
+    for (size_t i = 5; i < nw;) {
+        uint32_t oc = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *in = w + i;
+        if (i == first_fn) { uint32_t x[] = {4u << 16 | cConst, t_f, kf, fb}; if (!put_n(&o, x, 4)) goto fail; }
+        if (oc == oLoad && len >= 4 && in[3] < bound && ac[in[3]] && in[1] < bound && isf[in[1]]) {
+            uint32_t raw = nb++;
+            if (!put(&o, in[0]) || !put(&o, in[1]) || !put(&o, raw) || !put_n(&o, in + 3, len - 3)) goto fail;
+            uint32_t x[] = {5u << 16 | oFMul, in[1], in[2], raw, kf}; if (!put_n(&o, x, 5)) goto fail;
+            (*nfix)++; i += len; continue;
+        }
+        if (!put_n(&o, in, len)) goto fail;
+        i += len;
+    }
+    o.w[3] = nb; *out_nw = o.n; out = o.w; o.w = NULL;
+fail:
+    free(o.w); if (!out) *nfix = 0;
+done:
+    free(cval); free(ac); free(isc); free(bvar); free(isf);
+    return out;
 }

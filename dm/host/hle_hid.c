@@ -251,7 +251,15 @@ static void *ctl_main(void *arg) {
                 if (!strncmp(line, "shot ", 5)) { dm_gfx_shot_at(1, line + 5); LOG("DM_CTL: screenshot of the next frame → %s", line + 5); continue; }
                 if (!strncmp(line, "texlist ", 8)) { void dm_gfx_texlist(int target); dm_gfx_texlist(atoi(line + 8)); continue; }
                 if (!strncmp(line, "texraw ", 7)) { void dm_gfx_texraw(uint64_t serial, const char *path); char *e2; uint64_t s = strtoull(line + 7, &e2, 10); while (*e2 == ' ') e2++; dm_gfx_texraw(s, e2); continue; }
+                if (!strncmp(line, "vpeek ", 6)) {   // (Pocket Dock diagnostic) "vpeek <addr> <n>": an address in a sparse virtual pool read through its physical page (nvn_sparse_resolve)
+                    void dm_ctl_peek(uint64_t a, int n); int nvn_sparse_resolve(uint64_t a, uint64_t n, uint64_t *phys); char *e2; uint64_t a = strtoull(line + 6, &e2, 16), ph = 0; int nn = (int)strtol(e2, NULL, 0);
+                    if (nvn_sparse_resolve(a, 4, &ph)) { LOG("DM_CTL: vpeek %#llx: physical %#llx", (unsigned long long)a, (unsigned long long)ph); dm_ctl_peek(ph, nn); }
+                    else LOG("DM_CTL: vpeek %#llx: not in a mapped page of a sparse virtual pool", (unsigned long long)a);
+                    continue; }
                 if (!strncmp(line, "peek ", 5)) { void dm_ctl_peek(uint64_t a, int n); char *e2; uint64_t a = strtoull(line + 5, &e2, 16); dm_ctl_peek(a, (int)strtol(e2, NULL, 0)); continue; }
+                if (!strncmp(line, "poke ", 5)) { void dm_ctl_poke(uint64_t a, const uint32_t *w, int n); char *e2, *e3; uint64_t a = strtoull(line + 5, &e2, 16); uint32_t w[16]; int n = 0;
+                    while (n < 16) { uint32_t v = (uint32_t)strtoul(e2, &e3, 16); if (e3 == e2) break; w[n++] = v; e2 = e3; }
+                    if (n) dm_ctl_poke(a, w, n); continue; }
                 if (!strncmp(line, "memdump ", 8)) { void dm_ctl_memdump(uint64_t a, uint64_t n, const char *path); char *e2, *e3; uint64_t a = strtoull(line + 8, &e2, 16), n = strtoull(e2, &e3, 0);
                                                      while (*e3 == ' ') e3++; dm_ctl_memdump(a, n, e3); continue; }
                 if (!strncmp(line, "cvari ", 6)) { void dm_ctl_cvar_i32(uint64_t off, int32_t v); char *e2; uint64_t off = strtoull(line + 6, &e2, 16); dm_ctl_cvar_i32(off, (int32_t)strtol(e2, NULL, 0)); continue; }
@@ -1071,6 +1079,11 @@ HLE_FORCE("_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleE
 // Mouse / keyboard: not connected
 HLE_FORCE("_ZN2nn3hid15InitializeMouseEv", "mouse; not provided by the host", void, h_hid_InitMouse, void) {}
 HLE_FORCE("_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEi", "mouse states: 0 entries", int, h_hid_MouseStates, void *out, int n) { (void)out; (void)n; return 0; }
+// The handle forms (Cyberpunk 2077 for Nintendo Switch 2, SDK 20.5.3: the Joy-Con 2 mouse): the SDK's own ones open the hid service and abort in sm::Initialize (Result 0xe15).
+// One handle, 0, for a mouse that is not connected: no states
+HLE_FORCE("_ZN2nn3hid14GetMouseHandleEv", "mouse handle (Joy-Con 2 mouse): 0, not connected", uint64_t, h_hid_MouseHandle, void) { return 0; }
+HLE_FORCE("_ZN2nn3hid15InitializeMouseERKNS0_11MouseHandleE", "mouse of a handle (Joy-Con 2 mouse); not provided by the host", void, h_hid_InitMouseH, const void *h) { (void)h; }
+HLE_FORCE("_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEiRKNS0_11MouseHandleE", "mouse states of a handle (Joy-Con 2 mouse): 0 entries", int, h_hid_MouseStatesH, void *out, int n, const void *h) { (void)out; (void)n; (void)h; return 0; }
 // Single state (13 Sentinels calls it every frame; without the hook the sdk aborts on its uninitialized mouse resource): MouseState is 0x28 bytes {sampling number i64, x, y, dx, dy, wheel dx, dy, buttons, attributes}; attributes 0 = not connected
 HLE_FORCE("_ZN2nn3hid13GetMouseStateEPNS0_10MouseStateE", "mouse state: not connected (MouseState 0x28 bytes zeroed)", void, h_hid_MouseState, void *s) {
     memset(s, 0, 0x28); ((int64_t *)s)[0] = atomic_fetch_add(&g_sampling, 1) + 1;

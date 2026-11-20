@@ -349,9 +349,14 @@ static void aa_close(struct aa_out *o) {
     free(o->scratch); o->scratch = NULL; o->scratch_frames = 0;
     aa_feed_stop(o); free(o->ring); o->ring = NULL;
 }
+static _Atomic int32_t g_aa_device;
+void dm_audio_set_device(int32_t id) { atomic_store_explicit(&g_aa_device, id, memory_order_release); dm_audio_reset(); }
+
 static aaudio_result_t aa_try(struct aa_out *o, int rate) {
     AAudioStreamBuilder *b = NULL; aaudio_result_t r = AAudio_createStreamBuilder(&b);
     if (r != AAUDIO_OK) return r;
+    int32_t dev = atomic_load_explicit(&g_aa_device, memory_order_acquire);
+    if (dev > 0) AAudioStreamBuilder_setDeviceId(b, dev);
     AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
     AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
     AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);   // several outputs at once (a game's middleware and the audio renderer)

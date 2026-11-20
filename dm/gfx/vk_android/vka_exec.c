@@ -672,6 +672,7 @@ void vka_rp_sub_begin(void) {
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vk.vkBeginCommandBuffer(g_cb, &bi);
     vka_gbar_cb(g_cb);   // the game's barriers between dispatches (vka_gbar.c) follow this command buffer
+    { void vka_mem_sink_clear(VkCommandBuffer cb); vka_mem_sink_clear(g_cb); }   // (Pocket Dock) the raw global memory sink zeroed (DM_VK_GMEM_SINK_CLEAR; ordered by vka_barrier below)
     if (ts_init()) {
         qf.reset(g_cb, g_qp, k * QPS, QPS); qf.write(g_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_qp, k * QPS);
         g_slot_frame[k] = g_frame; g_slot_ts[k] = 1; g_slot_parts[k] = 1; g_part_seen = 0; gpu_tag_begin(g_frame);
@@ -1106,8 +1107,50 @@ static void clear_ds(const p_clear_ds *c) {
     vka_clear_outside(&pc);
     vka_img_written(im); g_stat_ops++;
 }
+// (Pocket Dock) ClearTexture of a buffer texture: a buffer texture has no Vulkan image (vka_tbuf.c views its guest memory), so vka_tex_get finds none and the clear
+// used to be dropped. It is a fill of the elements' bytes: Cyberpunk 2077 zeroes its light tile lists' counters (28-element R32UI buffer textures in fresh transient IDs each
+// frame) this way; left as they were, the counter held old bytes, 54965357141e7f1d's tile list ran far past its end and d46bb491cd6a82d5's indirect draw of count × 6 vertices hung
+// the GPU (DM_VK_TBUF_CLEAR=0: dropped as before)
+static int clear_tbuf(const p_clear_tex *c) {
+    int target = c->has_view && c->view.set_target ? c->view.target : c->tex->d.target;
+    if (target != NVN_TEXTURE_TARGET_BUFFER || !VKA_ENV("DM_VK_TBUF_CLEAR", 1)) return 0;
+    int fmt = c->has_view && c->view.set_format ? c->view.format : c->tex->d.format; vka_fmt f;
+    if (!c->tex->mem || !vka_fmt_of(fmt, &f)) { VRED_ONCE("ClearTexture of a buffer texture (format %#x) without memory or format: skipped", fmt); return 1; }
+    uint8_t px[16]; int bpe = 0, nch = 0; uint32_t u[4]; float fl[4];
+    for (int i = 0; i < 4; i++) { u[i] = c->c.u[i]; fl[i] = c->c.f[i]; }
+    switch (f.vk) {
+    case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: case VK_FORMAT_R32_SFLOAT: nch = 1; break;
+    case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32_SFLOAT: nch = 2; break;
+    case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_R32G32B32A32_SFLOAT: nch = 4; break;
+    case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_UNORM:
+        for (int i = 0; i < 4; i++) px[i] = c->is_uint || f.kind == 1 ? (uint8_t)u[i] : (uint8_t)lrintf((fl[i] < 0 ? 0 : fl[i] > 1 ? 1 : fl[i]) * 255.0f);
+        bpe = 4; nch = 4; break;
+    default: VRED_ONCE("ClearTexture of a buffer texture in Vulkan format %d (NVN %#x) is not on Vulkan yet: skipped", (int)f.vk, fmt); return 1;
+    }
+    if (!bpe) {   // 32-bit channels: the value's bits (a float clear of an integer format converts, as a clear does)
+        for (int i = 0; i < nch; i++) {
+            uint32_t v = c->is_uint ? u[i] : f.kind == 0 ? (memcpy(&v, &fl[i], 4), v) : f.kind == 1 ? (uint32_t)fl[i] : (uint32_t)(int32_t)fl[i];
+            memcpy(px + 4 * i, &v, 4);
+        }
+        bpe = 4 * nch;
+    }
+    if ((c->mask & ((1 << nch) - 1)) != (1 << nch) - 1) { if (c->mask & 0xf) VRED_ONCE("ClearTexture of a buffer texture with channel mask %#x: skipped", c->mask); return 1; }
+    int64_t x0 = c->r.xoffset > 0 ? c->r.xoffset : 0, w = c->r.width, all = (int64_t)c->tex->d.width;
+    if (x0 >= all || w <= 0) return 1;
+    if (x0 + w > all) w = all - x0;
+    uint64_t dst = (uint64_t)(uintptr_t)c->tex->mem + (uint64_t)x0 * (uint64_t)bpe, n = (uint64_t)w * (uint64_t)bpe;
+    static _Atomic int nlog; if (atomic_fetch_add(&nlog, 1) < VKA_ENV("DM_VK_TBUF_CLEAR_LOG", 4)) VLOG("buffer texture clear: %#llx, %lld elements of %d bytes (NVN format %#x), value %08x %08x %08x %08x",
+        (unsigned long long)dst, (long long)w, bpe, fmt, u[0], u[1], u[2], u[3]);
+    vka_barrier(g_cb);
+    if (bpe == 4) { uint32_t v; memcpy(&v, px, 4); buf_fill(dst, n, v); }
+    else if (n <= (1u << 20)) { uint8_t *d = malloc(n); if (d) { for (uint64_t i = 0; i < n; i += (uint64_t)bpe) memcpy(d + i, px, (size_t)bpe); buf_update(d, dst, n); free(d); } }
+    else VRED_ONCE("ClearTexture of a buffer texture of %llu bytes with %d-byte elements: too large, skipped", (unsigned long long)n, bpe);
+    vka_barrier(g_cb); g_stat_ops++;
+    return 1;
+}
 static void clear_tex(const p_clear_tex *c) {
     if (S.rc_skip || !c->tex) return;
+    if (clear_tbuf(c)) return;
     vka_img *im = vka_tex_get(c->tex, g_cb); vka_fmt f;
     if (!im || !vka_fmt_of(c->has_view && c->view.set_format ? c->view.format : c->tex->d.format, &f)) return;
     if (f.kind >= 3) { VRED_ONCE("ClearTexture of a depth / stencil texture (format %#x)", c->tex->d.format); return; }
@@ -1153,9 +1196,21 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
     size_t img = S.copy_img_stride ? (size_t)S.copy_img_stride : row * rows;
     int is3d = im->depth > 1 || c->tex->d.target == NVN_TEXTURE_TARGET_3D, nz = c->r.depth > 0 ? c->r.depth : 1;
     if (row % f->bpb) { VRED_ONCE("buffer copy row stride %zu is not a whole number of %u-byte blocks", row, f->bpb); return; }
+    {   // Pocket Dock: a region past the image's level (or its layers) is not handed to the driver: Qualcomm's crashed in vkCmdCopyBufferToImage loading Cyberpunk 2077's first scene
+        uint32_t lw = im->w >> lv ? im->w >> lv : 1, lh = im->h >> lv ? im->h >> lv : 1, ld = is3d ? (im->depth >> lv ? im->depth >> lv : 1) : 1;
+        uint32_t rw = (lw + f->bw - 1) / f->bw * f->bw, rh = (lh + f->bh - 1) / f->bh * f->bh;
+        int out = c->r.xoffset < 0 || c->r.yoffset < 0 || c->r.zoffset < 0 || (uint32_t)(c->r.xoffset + c->r.width) > rw || (uint32_t)(c->r.yoffset + c->r.height) > rh ||
+                  (is3d ? (uint32_t)(c->r.zoffset + nz) > ld : l0 + (uint32_t)c->r.zoffset + (uint32_t)nz > im->layers);
+        if (out && VKA_ENV("DM_VK_COPY_CLIP", 1)) { static _Atomic int nr; if (atomic_fetch_add(&nr, 1) < 16) VRED("%s of texture serial %llu %ux%u layers %u level %u: region %d,%d,%d %dx%dx%d (layer %u) is past the image: skipped",
+            to_tex ? "buffer → texture copy" : "texture → buffer copy", (unsigned long long)im->serial, im->w, im->h, im->layers, lv, c->r.xoffset, c->r.yoffset, c->r.zoffset, c->r.width, c->r.height, nz, l0); return; }
+    }
     uint64_t span = img * (size_t)(nz - 1) + row * (rows - 1) + (size_t)((c->r.width + f->bw - 1) / f->bw) * f->bpb;
     VkBuffer b; VkDeviceSize o;
     if (!vka_addr(c->src, span, &b, &o, NULL)) { static _Atomic int nr; if (atomic_fetch_add(&nr, 1) < 8) VRED("%s at %#llx (%llu bytes) is not in placed guest RAM", to_tex ? "buffer → texture copy source" : "texture → buffer copy destination", (unsigned long long)c->src, (unsigned long long)span); return; }
+    { static int lim = -1; static _Atomic int k; if (lim < 0) lim = VKA_ENV("DM_VK_B2T_PEEK", 0);   // (Pocket Dock diagnostic) the source's middle word as the replay copies it
+      if (to_tex && atomic_load(&k) < lim) { atomic_fetch_add(&k, 1); const volatile uint64_t *m = (const volatile uint64_t *)(uintptr_t)(c->src + span / 2 - (span / 2) % 8);
+          uint64_t nz8 = 0; for (uint64_t q = 0; q < span / 8; q += 4096) nz8 += ((const volatile uint64_t *)(uintptr_t)c->src)[q] != 0;
+          VLOG("b2t peek: frame %llu serial %llu %ux%u src %#llx mid %016llx nonzero samples %llu of %llu", (unsigned long long)vka_frame(), (unsigned long long)im->serial, c->r.width, c->r.height, (unsigned long long)c->src, (unsigned long long)*m, (unsigned long long)nz8, (unsigned long long)(span / 8 / 4096 + 1)); } }
     vka_span s = {0}; VkDeviceSize al = asp == VK_IMAGE_ASPECT_COLOR_BIT ? (f->bpb % 4 == 0 ? f->bpb : f->bpb % 2 == 0 ? 2 * f->bpb : 4 * f->bpb) : 4;   // a whole block and a multiple of 4
     int bounce = o % al != 0 || (img % row) != 0;   // Vulkan wants block-aligned offsets and layers a whole number of rows apart
     if (bounce) {
@@ -1169,7 +1224,10 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
     for (int z = 0; z < (is3d ? 1 : nz) && n < 64; z++)
         rg[n++] = (VkBufferImageCopy){(bounce ? s.off : o) + (is3d ? 0 : z * img), (uint32_t)(row / f->bpb * f->bw), (uint32_t)(img / row * f->bh),
             {asp, lv, is3d ? 0 : l0 + (uint32_t)c->r.zoffset + (uint32_t)z, 1}, {c->r.xoffset, c->r.yoffset, is3d ? c->r.zoffset : 0}, {(uint32_t)c->r.width, (uint32_t)c->r.height, is3d ? (uint32_t)nz : 1}};
-    if (to_tex) { vk.vkCmdCopyBufferToImage(g_cb, bounce ? s.buf : b, im->img, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)n, rg); vka_img_written(im); }
+    if (to_tex) { vk.vkCmdCopyBufferToImage(g_cb, bounce ? s.buf : b, im->img, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)n, rg); vka_img_written(im);
+        if (VKA_ENV("DM_VK_B2T_FILL", 0) && f->bpb == 1 && asp == VK_IMAGE_ASPECT_COLOR_BIT) {   // (Pocket Dock diagnostic: the copied 8-bit texture filled with DM_VK_B2T_FILL / 255 after the copy)
+            vka_barrier(g_cb); VkClearColorValue cv = {.float32 = {VKA_ENV("DM_VK_B2T_FILL", 0) / 255.0f, 0, 0, 1}}; VkImageSubresourceRange sr = {asp, lv, 1, l0, 1};
+            vk.vkCmdClearColorImage(g_cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &sr); vka_barrier(g_cb); } }
     else {
         vka_tex_gw_opaque(c->src, span);
         vk.vkCmdCopyImageToBuffer(g_cb, im->img, VK_IMAGE_LAYOUT_GENERAL, bounce ? s.buf : b, (uint32_t)n, rg);

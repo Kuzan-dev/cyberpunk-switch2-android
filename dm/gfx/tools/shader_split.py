@@ -454,6 +454,25 @@ def bahs_variations(d, label, entries):
             if a in taken: BAHS_VAR[f'{label}#BAHS@{a:#x}'] = f'{label}#BAHS#prog{p}#var{seen[k]}'
             seen[k] += 1
 
+RDAR, RDHS = b'RDAR', b'RDHS'
+def red_shaders(d, label):
+    """REDengine 4's shader caches (Cyberpunk 2077 for Nintendo Switch 2: engine/shaderemporium_final.cache, 19,807 sections, and staticshaderemporium_final.cache, 551), the file
+    ending in a footer with the magic 'RDHS' (its last 8 bytes in the first, 16 in the static one, an older footer version). Records follow each other unaligned: a 0x44-byte header (16-byte hash, u32 record length, 8-byte hash, u32 code area length at +0x1c,
+    u32 control length at +0x20, ...), the NVN2 code area (SPH first, as the control section's +0x44 says long), then the control section (+0x30 long), then the record's tail
+    (its resource bindings). The control sections are found by their magic and the code area is the +0x44 bytes before each; the record header must name both lengths"""
+    out = []
+    for m in re.finditer(re.escape(CTL_MAGIC), d):
+        c = m.start()
+        if c + 0x68 > len(d) or not nvn2_ctl(d[c:c + NVN2_KEY_CTL]): continue
+        nctl, n = struct.unpack_from('<I', d, c + 0x30)[0], struct.unpack_from('<I', d, c + 0x44)[0]
+        h = c - n - 0x44
+        if not n or h < 0 or c + nctl > len(d) or struct.unpack_from('<II', d, h + 0x1c) != (n, nctl): continue
+        ctl, code = d[c:c + nctl], d[c - n:c]
+        st = nvn2_stage(ctl, code)
+        if st is None or check(label, st, ctl, code): continue
+        out.append((f'{label}#RDHS@{h:#x}', st, ctl, code))
+    return out
+
 def mshd_shaders(d, label):
     out, c = [], d.find(CTL_MAGIC)
     while c >= 0:
@@ -3002,6 +3021,7 @@ def scan_blob(d, label, out, depth=0, left=None):
     if shaders := sead_prim_shaders(d, label): out.extend(shaders); return
     if d[:len(TFXO)] == TFXO: out.extend(tfxo_shaders(d, label)); return
     if d[:4] == b'MSHD': out.extend(mshd_shaders(d, label)); return
+    if RDHS in d[-32:]: out.extend(red_shaders(d, label)); return
     if d[:4] == PGDAT and len(d) >= 0x1c and (mem := pgdat_members(d, label)) is not None:   # PlatinumGames
         for nm, m in mem: scan_blob(m, f'{label}/{nm}', out, depth + 1, left)
         return
@@ -3253,6 +3273,7 @@ def scan_file_in(args):
     if len(args) > 2 and args[2][0] == b'ARH1':
         arh_shaders(path, rel, args[2][1], found)
         return rel, uniq_keys(found), var_pairs(found), trees
+    if head[:4] == RDAR: return rel, {}, set(), trees   # REDengine 4's resource archives (Cyberpunk 2077: 65 GB): its shaders are in its shader caches (red_shaders), not here
     if head[:4] == NLG_DICT:
         nlg_shaders(path, '/' + rel, found)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -3381,7 +3402,7 @@ def scan_whole(path, rel, head, found, trees):   # scan_file_in for a file no ar
         try: pairs = unity_shaders(d, '/' + rel, found, trees if not TREES else dict(TREES))
         except unityfs.NoTree: return rel, {}, set(), 'defer'
         return rel, uniq_keys(found), var_pairs(found) | {(a, b, 'prog') for a, b in pairs}, trees
-    elif b'BNSH\0\0\0\0' not in d and b'BAHS' not in d and d[:4] != b'MSHD' and d[:4] != b'NDSR' and d[:4] != b'NARC' and d[:4] != b'NDVE' and not (d[:4] == b'SARC' and b'Yaz0' in d) and b'\x91\x68\x86\x19' not in d and MGFX not in d and NEEDLE not in d and d[:8] != PACX4 and d[:8] != SUMO_MUX and SUMO_NX not in d and NVNSH not in d: return rel, {}, set(), {}   # a SARC may hold Yaz0 members, a NARC packed ones (cra.undo)
+    elif b'BNSH\0\0\0\0' not in d and b'BAHS' not in d and d[:4] != b'MSHD' and RDHS not in d[-32:] and d[:4] != b'NDSR' and d[:4] != b'NARC' and d[:4] != b'NDVE' and not (d[:4] == b'SARC' and b'Yaz0' in d) and b'\x91\x68\x86\x19' not in d and MGFX not in d and NEEDLE not in d and d[:8] != PACX4 and d[:8] != SUMO_MUX and SUMO_NX not in d and NVNSH not in d: return rel, {}, set(), {}   # a SARC may hold Yaz0 members, a NARC packed ones (cra.undo)
     else:
         scan_blob(d, '/' + rel, found)
         # whole GLSLC outputs in a file no other reader takes (FINAL FANTASY TACTICS - The Ivalice Chronicles: its engine's technique files, resources_nx/…/shader/*.tec, 261 outputs beside

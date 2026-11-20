@@ -360,11 +360,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
         // its visibility and material passes. The bank maps to that block of c[24] (dmsh_abi.h DMSH_PUSH_BLOCKS; an indexed read, LDC Ra / ULDC URa, is moved by the block's base
         // with it). Taken for the uniform slots the game binds, the mesh shader read three unbound slots and the material pass the wrong tables: every object drawn through the
         // visibility buffer came out black. Another stage's bank is refused.
+        // Pocket Dock: bank 24 + b is push block b whichever the stage (the host keeps every block of the group, dmsh_abi.h DMSH_PUSH_BLOCKS). Cyberpunk 2077 (SDK 20.5.3) reads
+        // blocks 1, 6 and 7 from its vertex and pixel shaders: 3,649 shaders were refused when only the stage's own bank was taken
         private static int AStageBlock(EmitterContext context, int bank)
         {
-            if (bank != context.TranslatorContext.GpuAccessor.QueryAmpereStageBank())
+            if (bank < 25 || bank > 31)
             {
-                throw AFail(context, $"constant bank c[{bank}], which is not this stage's buffer bank");
+                throw AFail(context, $"constant bank c[{bank}], past the push blocks");
             }
 
             return bank - 24;

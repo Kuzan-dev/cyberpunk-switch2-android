@@ -4,7 +4,7 @@
 // default) then shrinks that rectangle about its own aspect, and the result sits at (place_x, place_y) of the free space in 1/10000 (nxhost_picture_place: 5000 centred)
 #pragma once
 
-static inline int vka_fit_size(int pct) { return pct <= 0 || pct > 100 ? 100 : pct < 50 ? 50 : pct; }
+static inline int vka_fit_size(int pct) { return pct <= 0 || pct > 100 ? 100 : pct < 25 ? 25 : pct; }   // (Pocket Dock: down to 25 %, its pause shows the whole frame shrunk into a card; the panel offers 50..100)
 
 static inline void vka_fit_rect(int ew, int eh, int cw, int ch, int stretch, int size_pct, int place_x, int place_y, int r[4]) {
     if (cw <= 0) cw = 1;

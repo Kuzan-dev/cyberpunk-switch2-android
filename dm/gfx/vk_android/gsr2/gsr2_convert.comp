@@ -14,7 +14,7 @@ layout(set = 0, binding = 1) uniform highp sampler2D InputColor;
 layout(set = 0, binding = 2) uniform highp sampler2D InputVelocity;
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D YCoCgColor;              // Y, Co - 0.5, Cg - 0.5
 layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D MotionDepthAlphaBuffer;  // motion (NDC), nearest reversed depth of the 3x3, alpha mask 0
-layout(push_constant) uniform P { vec2 renderSize; vec2 renderSizeRcp; vec2 mvs; float kfov; float reset; ivec2 cbase; float vrej; float vlo; float vk; } p;   // activate's block
+layout(push_constant) uniform P { vec2 renderSize; vec2 renderSizeRcp; vec2 mvs; float kfov; float reset; ivec2 cbase; float vrej; float vlo; float vk; float gain; float lift; float liftref; } p;   // gain: DM_VK_DLSS_GAIN; lift, liftref: DM_VK_DLSS_LIFT / _LIFT_REF (Pocket Dock)   // activate's block (it ends at gain)
 void main()
 {
     ivec2 ip = ivec2(gl_GlobalInvocationID.xy), lim = ivec2(p.renderSize) - 1;
@@ -22,7 +22,16 @@ void main()
     float nz = 0.0;
     for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) nz = max(nz, texelFetch(InputDepth, clamp(ip + ivec2(dx, dy), ivec2(0), lim), 0).x);
     vec2 motion = -2.0 * texelFetch(InputVelocity, ip, 0).xy * p.mvs;
-    vec3 c = max(texelFetch(InputColor, ip + p.cbase, 0).xyz, vec3(0.0));
+    vec3 c = texelFetch(InputColor, ip + p.cbase, 0).xyz;
+    // Pocket Dock: a NaN or infinite input (or motion) would enter the history and spread over the whole picture for good (Cyberpunk 2077's world went black):
+    // such a texel counts as black, such motion as none; max() does not clear a NaN
+    if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);
+    c = clamp(c * p.gain, vec3(0.0), vec3(65504.0));
+    // Pocket Dock: DM_VK_DLSS_LIFT (< 1) raises the dark end of the scene, on its brightest channel so hues stay: L' = ref (L / ref)^lift (Cyberpunk 2077's ambient light is
+    // missing, its shadows black; a stopgap while the probe GI is open)
+    if (p.lift > 0.0 && p.lift != 1.0) { float L = max(max(c.x, c.y), c.z); if (L > 0.0) c *= p.liftref * pow(L / p.liftref, p.lift) / L; c = clamp(c, vec3(0.0), vec3(65504.0)); }
+    if (any(isnan(motion)) || any(isinf(motion))) motion = vec2(0.0);
+    if (isnan(nz) || isinf(nz)) nz = 0.0;
     c /= max(max(c.x, c.y), c.z) + 1.0;   // simple tonemap (preExposure 1)
     float Y = 0.25 * (c.x + 2.0 * c.y + c.z);
     float Co = clamp(0.5 * c.x + 0.5 - 0.5 * c.z, 0.0, 1.0);

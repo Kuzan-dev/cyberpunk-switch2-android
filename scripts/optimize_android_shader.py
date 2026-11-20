@@ -20,13 +20,13 @@ import vk_android_delta as delta
 import zstandard  # pyright: ignore[reportMissingImports]  # Optional build-host dependency.
 
 
-def optimize(source, destination, keys):
+def optimize(source, destination, keys, any_stage=False):
     if destination.exists():
         raise ValueError(f'output already exists: {destination}')
     library = delta.Library(source)
     try:
         selected = [library.entry(library.index[key]) for key in sorted(set(keys))]
-        if any(entry[16] != delta.VK['STAGE_CS'] for _, entry, _, _, _ in selected):
+        if not any_stage and any(entry[16] != delta.VK['STAGE_CS'] for _, entry, _, _, _ in selected):
             raise ValueError('select compute shaders only')
         report = []
         with tempfile.TemporaryDirectory(dir=destination.parent) as scratch:
@@ -83,10 +83,11 @@ def main():
     parser.add_argument('source', type=Path)
     parser.add_argument('destination', type=Path)
     parser.add_argument('--key', action='append', required=True)
+    parser.add_argument('--any-stage', action='store_true', help='Pocket Dock: also vertex / pixel entries (Qualcomm -13 on graphics pipelines)')
     args = parser.parse_args()
     try:
         keys = [f'{int(key, 16):016x}' for key in args.key]
-        report = optimize(args.source, args.destination, keys)
+        report = optimize(args.source, args.destination, keys, args.any_stage)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         parser.exit(1, f'optimization failed: {error}\n')
     print(json.dumps(report, indent=2))

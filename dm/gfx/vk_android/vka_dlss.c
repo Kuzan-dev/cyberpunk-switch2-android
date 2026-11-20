@@ -15,6 +15,15 @@
 #include "vka.h"
 #include "vka_dlss_fsr.h"
 #include "gsr2/vka_gsr2_spv.h"
+#if __has_include("game_profile.h")
+#include "game_profile.h"
+#endif
+#ifndef DM_GAME_DLSS_LIFT
+#define DM_GAME_DLSS_LIFT 1.0f   // (Pocket Dock: game.tsv dlss_lift; 1 = off)
+#endif
+#ifndef DM_GAME_DLSS_GAIN
+#define DM_GAME_DLSS_GAIN 1.0f   // (Pocket Dock: game.tsv dlss_gain)
+#endif
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -195,8 +204,10 @@ int vka_dlss_run(VkCommandBuffer cb, const p_dlss *o, int mode, vka_img *s, uint
                      T.name, cl, T.motw, T.boxmotw, T.bsmov, T.hscale, T.boxtol3, T.mlo, T.mhi, T.hcr, T.sfcap, T.vrej, T.vlo, T.vk, T.mvnear, sharp * 100, sg, jsx, jsy, kfov, minlerp, hmin); }
             float mvs[2] = {(o->mv[0] ? o->mv[0] : 1.0f) / (float)iw * sg, (o->mv[1] ? o->mv[1] : 1.0f) / (float)ih * sg};
             float rst = (o->reset || f) ? 1.0f : 0.0f;
-            struct { float rs[2], rr[2], mvs[2], kfov, reset; int32_t cbase[2]; float vrej, vlo, vk, pad[19]; } pc3 = {{(float)iw, (float)ih}, {1.0f / iw, 1.0f / ih}, {mvs[0], mvs[1]}, kfov, rst, {sx, sy},
-                T.vrej, T.vlo, T.vk, {0}};
+            float gain3 = VKA_ENVF("DM_VK_DLSS_GAIN", DM_GAME_DLSS_GAIN); if (!(gain3 > 0)) gain3 = 1;
+            float lift3 = VKA_ENVF("DM_VK_DLSS_LIFT", DM_GAME_DLSS_LIFT), lref3 = VKA_ENVF("DM_VK_DLSS_LIFT_REF", 1.0f); if (!(lref3 > 0)) lref3 = 1;   // (Pocket Dock: shadows raised, gsr2_convert.comp)
+            struct { float rs[2], rr[2], mvs[2], kfov, reset; int32_t cbase[2]; float vrej, vlo, vk, gain, lift, liftref, pad[16]; } pc3 = {{(float)iw, (float)ih}, {1.0f / iw, 1.0f / ih}, {mvs[0], mvs[1]}, kfov, rst, {sx, sy},
+                T.vrej, T.vlo, T.vk, gain3, lift3, lref3, {0}};
             int m = D.m ^ 1;
             { VkImageView in[4] = {dv, cv, mv, dv}; VkSampler sm[4] = {D.ns, D.ns, D.ns, D.ns}; dpass(cb, P_GCONV, in, sm, D.ycc.view, D.mda[m].view, &pc3, iw, ih); }
             { VkImageView in[4] = {D.luma[m ^ 1].view, D.mda[m].view, D.ycc.view, D.mda[m ^ 1].view}; VkSampler sm[4] = {D.ns, D.ns, D.ns, D.ns}; dpass(cb, P_GACT, in, sm, D.mdc.view, D.luma[m].view, &pc3, iw, ih); }
@@ -217,7 +228,8 @@ int vka_dlss_run(VkCommandBuffer cb, const p_dlss *o, int mode, vka_img *s, uint
         float un = VKA_ENVF("DM_VK_DLSS_UNJITTER", 1);
         if (D.lmode != 2 || D.lsig[8] != un || D.lsig[7] != sharp || D.lsig[1] != jsx || D.lsig[2] != jsy) { D.lsig[8] = un; D.lsig[7] = sharp; D.lsig[1] = jsx; D.lsig[2] = jsy;
             VLOG("DLSS stand-in: FSR 1 (EASU + RCAS %.0f), un-jitter x%.2f (jitter signs x %+.0f y %+.0f)", sharp * 100, un, jsx, jsy); }
-        struct { int32_t size[2], base[2], tm; int32_t pad[27]; } pp = {{iw, ih}, {sx, sy}, 1, {0}};
+        float gain = VKA_ENVF("DM_VK_DLSS_GAIN", DM_GAME_DLSS_GAIN); if (!(gain > 0)) gain = 1;   // (Pocket Dock: the scene's brightness into the upscaler; Cyberpunk 2077's world is lit 32x dark, open)
+        struct { int32_t size[2], base[2], tm; float gain; int32_t pad[26]; } pp = {{iw, ih}, {sx, sy}, 1, gain, {0}};
         { VkImageView in[4] = {cv}; VkSampler sm[4] = {D.ns}; dpass(cb, P_PREP, in, sm, D.t.view, VK_NULL_HANDLE, &pp, iw, ih); }
         // AMD's FsrEasuCon for the whole work image, its sampling position moved by the frame's jitter: the game drew the point that belongs at input position p at
         // p + jitter (GSR2 reads the colour at its output UV + jitter / render size the same way), so output pixel o reads (o + 0.5) * scale - 0.5 + jitter

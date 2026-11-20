@@ -144,8 +144,23 @@ public final class FrontendLaunch extends Activity {
     }
 
     private void play(Game g) {
-        startActivity(new Intent(this, GameActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                .putExtra("title_id", g.titleId).putExtra("name", g.name).putExtra("game", g.gameDir).putExtra("pack", g.packDir).putExtra("frontend", true));
+        boolean pd = getIntent().getBooleanExtra("pocketdock", false);
+        String tname = getIntent().getStringExtra("title_name");
+        String cover = getIntent().getStringExtra("cover_path");
+        Intent i = new Intent(this, GameActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | (pd ? Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS : 0))
+                .putExtra("title_id", g.titleId).putExtra("name", g.name)
+                .putExtra("title_name", tname != null && !tname.isEmpty() ? tname : g.name)
+                .putExtra("cover_path", cover)
+                .putExtra("game", g.gameDir).putExtra("pack", g.packDir).putExtra("frontend", true)
+                .putExtra("pocketdock", pd)
+                .putExtra(GameActivity.EXTRA_TV, getIntent().getIntExtra(GameActivity.EXTRA_TV, android.view.Display.INVALID_DISPLAY))   // (Pocket Dock: the TV the game shows on as a presentation)
+                .putExtra("pocketdock_pause", getIntent().getBooleanExtra("pocketdock_pause", false)).putExtra("pocketdock_stop", getIntent().getBooleanExtra("pocketdock_stop", false));   // (Pocket Dock's phone remote)   // Pocket Dock: its stop goes back to Pocket Dock (GameActivity.backToFrontend)
+        android.view.Display d = getDisplay();
+        if (d != null && d.getDisplayId() != android.view.Display.DEFAULT_DISPLAY) {
+            startActivity(i, android.app.ActivityOptions.makeBasic().setLaunchDisplayId(d.getDisplayId()).toBundle());
+        } else {
+            startActivity(i);
+        }
         finish();
     }
 

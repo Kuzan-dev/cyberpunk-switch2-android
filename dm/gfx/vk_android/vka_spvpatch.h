@@ -31,6 +31,10 @@ uint32_t *vka_spv_instance(const uint32_t *w, size_t nw, uint32_t binding, uint3
 uint32_t *vka_spv_gs_link(const uint32_t *gw, size_t gn, const uint32_t *vw, size_t vn, const uint32_t *fw, size_t fn, uint32_t *copied, uint32_t *nulled, size_t *out_nw, char *err, size_t errn);
 // A geometry shader that may emit nothing for a primitive made to emit one degenerate primitive instead (Adreno's binning pass; vka_spvpatch.c). NULL with err empty: nothing to do
 uint32_t *vka_spv_gs_fill(const uint32_t *w, size_t nw, size_t *out_nw, char *err, size_t errn);
+// Pocket Dock: each OpStore into a float pixel output stores 0 for a NaN or infinite component (vka_spv_finite_out; vka_shader.c lib_words, DM_VK_FS_FINITE). NULL: nothing to rewrite
+uint32_t *vka_spv_finite_out(const uint32_t *w, size_t nw, float maxv, size_t *out_nw, int *nfix);   // maxv > 0: also capped at maxv
+// Pocket Dock: loads of a uniform's float components (binding, [0][vec].c for c in mask) multiplied by factor (vka_spv_ub_scale; vka_shader.c ub_scale). NULL: nothing to rewrite
+uint32_t *vka_spv_ub_scale(const uint32_t *w, size_t nw, uint32_t binding, uint32_t vec, uint32_t mask, float factor, size_t *out_nw, int *nfix);
 // A pixel shader's colour outputs: the components each location's stores can write (bit c of comp[loc]), for the colour write mask: 0, or -1 when the module is not read
 int vka_spv_fout_comps(const uint32_t *w, size_t nw, uint8_t comp[8]);
 // Texture-use feedback for the texture pool (vka_spvpatch.c vka_spv_pool_fb): before each read of the pool (a one-index access chain into the sampled-image array at set
@@ -41,6 +45,8 @@ int vka_spv_fout_comps(const uint32_t *w, size_t nw, uint8_t comp[8]);
 // 1 added and right for every pipeline without alpha to coverage, 2 added and right only with the alpha test off too); NULL with err empty when the module reads no pool,
 // NULL with the reason in err when it cannot take the code (the module is then used as it is: its pool reads report nothing)
 enum { VKA_PFB_VTX_STORES = 1, VKA_PFB_EARLY = 2 };
+extern int vka_spv_int_fetch_on, vka_spv_int_gather_on, vka_spv_int_store_on, vka_spv_int_store_last;   // Pocket Dock: vka_spv_pool_fb first rewrites float fetches of pool images used only as integer bits into uint fetches (DM_VK_INT_FETCH)
+extern uint32_t vka_spv_img_set, vka_spv_img_binding, vka_spv_ibuf_set, vka_spv_ibuf_binding;   // Pocket Dock: where vka_spv_pool_fb moves the storage-image table (set 1 binding 2) to (vka_tex.c bindless_init)
 uint32_t *vka_spv_pool_fb(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_binding, uint32_t fb_set, uint32_t fb_binding, unsigned flags, uint32_t alpha_spec, size_t *out_nw, int *sites, int *early, char *err, size_t errn);
 // A pixel shader's user inputs moved to other locations, or made constant, for another earlier stage than its own (vka_spvpatch.c vka_spv_input_remap): the input at location
 // L < 16 moves to nibble L of map, or with nibble 0xf becomes a Private (0, 0, 0, 1). A malloc'd copy (*out_nw words; *moved / *consts the original locations of each kind);

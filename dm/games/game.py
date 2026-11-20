@@ -459,7 +459,12 @@ def header(g):
          '#define DM_GAME_RENDER_QUALITY {' + ', '.join(map(str, rq)) + '}', f'#define DM_GAME_RENDER_DEFAULT_OUT {q(aw or "1920x1080")}',
          '#define DM_GAME_RT_POOL {' + (', '.join(rtp) or '{"", "", 0, 0, 0, 0, {0}, {0}, {0}, 0}') + '}', f'#define DM_GAME_NRT_POOL {len(rtp)}',
          '#define DM_GAME_RES_LEVELS {' + (', '.join(rlv) or '{"", 0, 0, 0, {{0, 0}}}') + '}', f'#define DM_GAME_NRES_LEVELS {len(rlv)}',
-         *([f'#define DM_GAME_NVN_API_MAJOR {api.split(".")[0]}', f'#define DM_GAME_NVN_API_MINOR {api.split(".")[1]}'] if g.get('device_api', '') else []),   # without the key: by the SDK version (hle_nvn.c nvn_api)
+         *([f'#define DM_GAME_NVN_API_MAJOR {api.split(".")[0]}', f'#define DM_GAME_NVN_API_MINOR {api.split(".")[1]}'] if g.get('device_api', '') else []),
+         *([f'#define DM_GAME_DLSS_GAIN {float(g.get("dlss_gain"))!r}f'] if g.get('dlss_gain', '') else []),
+         *([f'#define DM_GAME_DLSS_LIFT {float(g.get("dlss_lift"))!r}f'] if g.get('dlss_lift', '') else []),   # (Pocket Dock) the DLSS stand-in's shadow lift (vka_dlss.c, DM_VK_DLSS_LIFT)
+         *([f'#define DM_GAME_BLOOM_SCALE "{g.get("bloom_scale")}"'] if g.get('bloom_scale', '') else []),   # (Pocket Dock) a uniform the stand-in's gain also scales (vka_shader.c ub_scale)
+         *([f'#define DM_GAME_FS_CLAMP "{g.get("fs_clamp")}"'] if g.get('fs_clamp', '') else []),   # (Pocket Dock) fs_finite shaders capped too (vka_shader.c fs_clamp)
+         *([f'#define DM_GAME_FS_FINITE "{g.get("fs_finite")}"'] if g.get('fs_finite', '') else []),   # (Pocket Dock) pixel shaders whose outputs are made finite (vka_shader.c fs_finite, DM_VK_FS_FINITE)   # (Pocket Dock) the DLSS stand-in's default scene gain (vka_dlss.c, DM_VK_DLSS_GAIN)   # without the key: by the SDK version (hle_nvn.c nvn_api)
          '']
     return '\n'.join(L)
 
