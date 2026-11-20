@@ -1840,3 +1840,81 @@ done:
     free(cval); free(ac); free(isc); free(bvar); free(isf);
     return out;
 }
+
+uint32_t *vka_spv_cp77_gi_fix(uint64_t key, const uint32_t *w, size_t nw, size_t *out_nw, int *nfix) {
+    *out_nw = 0; *nfix = 0;
+    if (!w || nw < 5 || w[0] != 0x07230203u) return NULL;
+    uint32_t bound = w[3], nb = bound;
+    vec_t o = {0};
+    enum { oExt = 12, oConst = 43, oFMul = 133, oIsNan = 156, oSel = 169, oBar = 224, oLbl = 248 };
+
+    if (key == 0x2d95814530996f9dULL && nw == 20143 && bound == 12512) {
+        // 2d95: insert missing OpControlBarrier(Workgroup, Workgroup, AcquireRelease|WorkgroupMemory=264) after labels 5039 and 7851
+        uint32_t c264 = nb++;
+        if (!put_n(&o, w, 5)) goto fail_gi;
+        for (size_t i = 5; i < nw;) {
+            uint32_t oc = w[i] & 0xffff, len = w[i] >> 16; if (!len || i + len > nw) goto fail_gi;
+            const uint32_t *in = w + i;
+            if (!put_n(&o, in, len)) goto fail_gi;
+            if (oc == oConst && len == 4 && in[1] == 1 && in[2] == 12184 && in[3] == 2) {
+                uint32_t x[] = {4u << 16 | oConst, 1, c264, 264}; if (!put_n(&o, x, 4)) goto fail_gi;
+            } else if (oc == oLbl && len == 2 && (in[1] == 5039 || in[1] == 7851)) {
+                uint32_t x[] = {4u << 16 | oBar, 12184, 12184, c264}; if (!put_n(&o, x, 4)) goto fail_gi;
+                (*nfix)++;
+            }
+            i += len;
+        }
+        if (*nfix != 2) goto fail_gi;
+    } else if (key == 0xa079bd7f5d3fc904ULL && nw == 32289 && bound == 18575) {
+        // a079: break indirect feedback loop (12033/12044/12084 * 0.0) and guard/clamp surfel output (13321/13324/13327) to [0, 4.0]
+        uint32_t c4 = nb++;
+        if (!put_n(&o, w, 5)) goto fail_gi;
+        for (size_t i = 5; i < nw;) {
+            uint32_t oc = w[i] & 0xffff, len = w[i] >> 16; if (!len || i + len > nw) goto fail_gi;
+            const uint32_t *in = w + i;
+            if (oc == oConst && len == 4 && in[1] == 4 && in[2] == 5596 && in[3] == 0) {
+                if (!put_n(&o, in, len)) goto fail_gi;
+                uint32_t x[] = {4u << 16 | oConst, 4, c4, 0x40800000u}; if (!put_n(&o, x, 4)) goto fail_gi;
+            } else if (oc == oFMul && len == 5 && (in[2] == 12033 || in[2] == 12044 || in[2] == 12084) && in[4] == 11422) {
+                uint32_t x[] = {in[0], in[1], in[2], in[3], 5596}; if (!put_n(&o, x, 5)) goto fail_gi;
+                (*nfix)++;
+            } else if (oc == oFMul && len == 5 && (in[2] == 13321 || in[2] == 13324 || in[2] == 13327)) {
+                uint32_t raw = nb++, isn = nb++, z = nb++;
+                uint32_t x1[] = {in[0], in[1], raw, in[3], in[4]};
+                uint32_t x2[] = {4u << 16 | oIsNan, 171, isn, raw};
+                uint32_t x3[] = {6u << 16 | oSel, 4, z, isn, 5596, raw};
+                uint32_t x4[] = {8u << 16 | oExt, 4, in[2], 5571, 81, z, 5596, c4};
+                if (!put_n(&o, x1, 5) || !put_n(&o, x2, 4) || !put_n(&o, x3, 6) || !put_n(&o, x4, 8)) goto fail_gi;
+                (*nfix)++;
+            } else {
+                if (!put_n(&o, in, len)) goto fail_gi;
+            }
+            i += len;
+        }
+        if (*nfix != 6) goto fail_gi;
+    } else if (key == 0x7c323321e98cd2aeULL && nw == 39342 && bound == 19959) {
+        // 7c32: select real 9ee33 diffuse GI (8625/8627/8629) where 9ee33 != 0 (9093) on diffuse terms 15566/15569/15572; specular untouched
+        if (!put_n(&o, w, 5)) goto fail_gi;
+        for (size_t i = 5; i < nw;) {
+            uint32_t oc = w[i] & 0xffff, len = w[i] >> 16; if (!len || i + len > nw) goto fail_gi;
+            const uint32_t *in = w + i;
+            if (oc == oFMul && len == 5 && (in[2] == 15566 || in[2] == 15569 || in[2] == 15572)) {
+                uint32_t gi = in[2] == 15566 ? 8625 : in[2] == 15569 ? 8627 : 8629;
+                uint32_t orig = nb++;
+                uint32_t x1[] = {in[0], in[1], orig, in[3], in[4]};
+                uint32_t x2[] = {6u << 16 | oSel, 4, in[2], 9093, gi, orig};
+                if (!put_n(&o, x1, 5) || !put_n(&o, x2, 6)) goto fail_gi;
+                (*nfix)++;
+            } else {
+                if (!put_n(&o, in, len)) goto fail_gi;
+            }
+            i += len;
+        }
+        if (*nfix != 3) goto fail_gi;
+    } else {
+        return NULL;
+    }
+    o.w[3] = nb; *out_nw = o.n; return o.w;
+fail_gi:
+    free(o.w); *out_nw = 0; *nfix = 0; return NULL;
+}

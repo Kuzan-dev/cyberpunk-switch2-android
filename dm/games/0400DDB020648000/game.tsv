@@ -19,8 +19,12 @@ shader_versions	v393216
 dlss_standin	1
 # Pocket Dock: FP32 adds / muls are translated NoContraction (the guest GPU never fused them): fused on Turnip, the deferred lighting's ambient term burnt the frame white (2026-11-19)
 shader_xlate_reduced	0
-# Pocket Dock: the stand-in multiplies the scene by this (DM_VK_DLSS_GAIN overrides); 8 matches the Switch 2 reference at night (2026-11-20; 32 burnt, 1 too dark)
-dlss_gain	6
+# Pocket Dock: the stand-in multiplies the scene by this (DM_VK_DLSS_GAIN overrides); 4 balances night and midday cleanly once real GI is active (2026-11-20)
+dlss_gain	4
+# Pocket Dock: Turnip's SHUFFLE_LDS variant 4 of a079 places subgroupBarrier() inside a divergent branch, corrupting surfel GI; use native subgroup shuffles (2026-11-20)
+shuffle_lds	0
+# Pocket Dock: built-in GI fixes for a079 (no indirect feedback + NaN/clamp), 2d95 (workgroup barriers), and 7c32 (diffuse 9ee33 GI select) (2026-11-20)
+cp77_gi_fix	1
 # ---- Files ----
 # main imports nothing from subsdk0 (CUDA / NvRm) or subsdk1 (NGX) that the host does not supply (dm/games/profile_guess.py modules)
 modules	main sdk
@@ -40,8 +44,8 @@ shader_note	Cyberpunk 2077 shaders
 # Pocket Dock (2026-11-18, Adreno 840, OnePlus 15): with Qualcomm 5bf0b7317d the image-buffer table (imgbuf_pool) hangs the GPU at the intro (read faults), Turnip 38 renders and plays
 # (title, menus, intro, gameplay): see ~/Documentos/Cyberpunk prueba/PROGRESO.md
 recommend	driver.id=8	driver=18
-# Pocket Dock: the DLSS stand-in raises the dark end of the scene (DM_VK_DLSS_LIFT): L' = (L)^0.7; a stopgap for the missing ambient light (probe GI, open), 2026-11-20
-dlss_lift	0.7
+# Pocket Dock: dlss_lift 0.7 stopgap removed now that real 9ee33 GI is active in 7c32 (2026-11-20)
+#dlss_lift	0.7
 # Pocket Dock: pixel shaders whose float outputs store 0 for NaN / infinite components (DM_VK_FS_FINITE): every pass DM_VK_NANSCAN found writing them (sky GI, fog, light,
 # bloom chain); an infinity in the bloom veiled the whole day picture white and the sky came out black (2026-11-20)
 fs_finite	b50a01ccb8b8f042,2c324be93b4e2c29,e2ee2d9d120d99bc,dabc51b5d6f4fb63,5dac7b6bc1e6e45a,fe63de81af690743,5cb391d343761de9,697d69aa44b2ad32,c958bd156e2632dc,16503584ad1e68db,2f08c76f6c3ced61,53c8ba46ed9e6078,c746b86a7c430b3c

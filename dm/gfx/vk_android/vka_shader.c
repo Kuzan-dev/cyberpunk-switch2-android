@@ -78,10 +78,16 @@ uint32_t vka_shader_sg_pin(int stage) { return stage >= 0 && stage < 8 ? g_sg_pi
 // default 1 on VK_DRIVER_ID_MESA_TURNIP, 0 on other drivers. Needs DMSH_VK_SHARED_MAX bytes of shared memory (the library keeps the modules within it).
 // Those modules index workgroup memory by SubgroupId * SubgroupSize + lane. A shader whose subgroup operations run as one-invocation subgroups (single_lane) takes the
 // base module instead (cs_variant): the rewrite makes SubgroupSize 1 and the lane 0 but leaves SubgroupId, so every invocation of a subgroup would share one slot
+#ifndef DM_GAME_SHUFFLE_LDS
+#define DM_GAME_SHUFFLE_LDS -1
+#endif
+#ifndef DM_GAME_CP77_GI_FIX
+#define DM_GAME_CP77_GI_FIX 0
+#endif
 static int g_shuffle_lds = -1;
 static void shuffle_plan(void) {
     const char *ev = getenv("DM_VK_SHUFFLE_LDS");
-    int want = ev && *ev ? atoi(ev) != 0 : V.driver_id == VK_DRIVER_ID_MESA_TURNIP;
+    int want = ev && *ev ? atoi(ev) != 0 : (DM_GAME_SHUFFLE_LDS >= 0 ? DM_GAME_SHUFFLE_LDS != 0 : V.driver_id == VK_DRIVER_ID_MESA_TURNIP);
     int fits = V.props.limits.maxComputeSharedMemorySize >= DMSH_VK_SHARED_MAX;
     g_shuffle_lds = want && fits;
     VLOG("compute subgroup shuffles: %s", g_shuffle_lds ? "through workgroup memory where the library has the module (DM_VK_SHUFFLE_LDS=0: the instruction)"
@@ -470,6 +476,10 @@ static int ub_scale(uint64_t key, uint32_t *bind, uint32_t *vec, uint32_t *mask)
 }
 static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, size_t *nb, char *err, size_t errn) {
     uint32_t *w = vka_shlib_spirv(L, m, nb, err, errn);
+    if (w && e && VKA_ENV("DM_VK_CP77_GI_FIX", DM_GAME_CP77_GI_FIX)) {
+        size_t on = 0; int nf = 0; uint32_t *o = vka_spv_cp77_gi_fix(e->key, w, *nb / 4, &on, &nf);
+        if (o) { free(w); w = o; *nb = on * 4; VLOG("cp77 gi fix: shader %016llx variant %u: %d patch(es) applied", (unsigned long long)e->key, m->variant, nf); }
+    }
     if (w && e && e->stage == DMSH_VK_STAGE_FS && fs_finite(e->key)) {
         size_t on = 0; int nf = 0; uint32_t *o = vka_spv_finite_out(w, *nb / 4, fs_clamp(e->key), &on, &nf);
         if (o) { free(w); w = o; *nb = on * 4; static _Atomic int nl; if (atomic_fetch_add(&nl, 1) < 16) VLOG("finite outputs: pixel shader %016llx variant %u: %d stores", (unsigned long long)e->key, m->variant, nf); }
