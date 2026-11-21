@@ -1846,7 +1846,7 @@ uint32_t *vka_spv_cp77_gi_fix(uint64_t key, const uint32_t *w, size_t nw, size_t
     if (!w || nw < 5 || w[0] != 0x07230203u) return NULL;
     uint32_t bound = w[3], nb = bound;
     vec_t o = {0};
-    enum { oExt = 12, oConst = 43, oFMul = 133, oIsNan = 156, oSel = 169, oBar = 224, oLbl = 248 };
+    enum { oExt = 12, oConst = 43, oFNeg = 127, oFAdd = 129, oFMul = 133, oFDiv = 136, oIsNan = 156, oLAnd = 167, oSel = 169, oFOGT = 186, oBar = 224, oLbl = 248 };
 
     if (key == 0x2d95814530996f9dULL && nw == 20143 && bound == 12512) {
         // 2d95: insert missing OpControlBarrier(Workgroup, Workgroup, AcquireRelease|WorkgroupMemory=264) after labels 5039 and 7851
@@ -1866,14 +1866,16 @@ uint32_t *vka_spv_cp77_gi_fix(uint64_t key, const uint32_t *w, size_t nw, size_t
         }
         if (*nfix != 2) goto fail_gi;
     } else if (key == 0xa079bd7f5d3fc904ULL && nw == 32289 && bound == 18575) {
-        // a079: break indirect feedback loop (12033/12044/12084 * 0.0) and guard/clamp surfel output (13321/13324/13327) to [0, 4.0]
-        uint32_t c4 = nb++;
+        // a079: break indirect feedback loop (12033/12044/12084 * 0.0) and guard/clamp surfel output (13321/13324/13327) to [0.0005, 4.0]
+        // (small non-zero floor prevents shadowed surfels from hitting exact 0.0 and flashing fallback tiles during camera motion)
+        uint32_t cmin = nb++, c4 = nb++;
         if (!put_n(&o, w, 5)) goto fail_gi;
         for (size_t i = 5; i < nw;) {
             uint32_t oc = w[i] & 0xffff, len = w[i] >> 16; if (!len || i + len > nw) goto fail_gi;
             const uint32_t *in = w + i;
             if (oc == oConst && len == 4 && in[1] == 4 && in[2] == 5596 && in[3] == 0) {
                 if (!put_n(&o, in, len)) goto fail_gi;
+                uint32_t xm[] = {4u << 16 | oConst, 4, cmin, 0x3a03126fu}; if (!put_n(&o, xm, 4)) goto fail_gi;
                 uint32_t x[] = {4u << 16 | oConst, 4, c4, 0x40800000u}; if (!put_n(&o, x, 4)) goto fail_gi;
             } else if (oc == oFMul && len == 5 && (in[2] == 12033 || in[2] == 12044 || in[2] == 12084) && in[4] == 11422) {
                 uint32_t x[] = {in[0], in[1], in[2], in[3], 5596}; if (!put_n(&o, x, 5)) goto fail_gi;
@@ -1882,8 +1884,8 @@ uint32_t *vka_spv_cp77_gi_fix(uint64_t key, const uint32_t *w, size_t nw, size_t
                 uint32_t raw = nb++, isn = nb++, z = nb++;
                 uint32_t x1[] = {in[0], in[1], raw, in[3], in[4]};
                 uint32_t x2[] = {4u << 16 | oIsNan, 171, isn, raw};
-                uint32_t x3[] = {6u << 16 | oSel, 4, z, isn, 5596, raw};
-                uint32_t x4[] = {8u << 16 | oExt, 4, in[2], 5571, 81, z, 5596, c4};
+                uint32_t x3[] = {6u << 16 | oSel, 4, z, isn, cmin, raw};
+                uint32_t x4[] = {8u << 16 | oExt, 4, in[2], 5571, 81, z, cmin, c4};
                 if (!put_n(&o, x1, 5) || !put_n(&o, x2, 4) || !put_n(&o, x3, 6) || !put_n(&o, x4, 8)) goto fail_gi;
                 (*nfix)++;
             } else {
@@ -1893,24 +1895,62 @@ uint32_t *vka_spv_cp77_gi_fix(uint64_t key, const uint32_t *w, size_t nw, size_t
         }
         if (*nfix != 6) goto fail_gi;
     } else if (key == 0x7c323321e98cd2aeULL && nw == 39342 && bound == 19959) {
-        // 7c32: select real 9ee33 diffuse GI (8625/8627/8629) where 9ee33 != 0 (9093) on diffuse terms 15566/15569/15572; specular untouched
+        // 7c32: smoothly blend real 9ee33 diffuse GI (8625/8627/8629) using GI-volume distance weight 9079 (avoids binary 9093 flashing squares on shadowed walls when moving);
+        // soft-compress indirect specular (16240/16249/16252) with Reinhard c/(1 + c*0.8333) (max 1.2) so night puddles stay crisp, dawn/day puddles stay glossy, and chrome/puddles never blow out
+        uint32_t crh = nb++, c100 = nb++;
         if (!put_n(&o, w, 5)) goto fail_gi;
         for (size_t i = 5; i < nw;) {
             uint32_t oc = w[i] & 0xffff, len = w[i] >> 16; if (!len || i + len > nw) goto fail_gi;
             const uint32_t *in = w + i;
-            if (oc == oFMul && len == 5 && (in[2] == 15566 || in[2] == 15569 || in[2] == 15572)) {
+            if (oc == oConst && len == 4 && in[1] == 4 && in[2] == 7782 && in[3] == 0x3f800000u) {
+                if (!put_n(&o, in, len)) goto fail_gi;
+                uint32_t xk[] = {4u << 16 | oConst, 4, crh, 0x3f555555u}; if (!put_n(&o, xk, 4)) goto fail_gi;
+                uint32_t xm[] = {4u << 16 | oConst, 4, c100, 0x42c80000u}; if (!put_n(&o, xm, 4)) goto fail_gi;
+            } else if (oc == oFMul && len == 5 && (in[2] == 15566 || in[2] == 15569 || in[2] == 15572)) {
                 uint32_t gi = in[2] == 15566 ? 8625 : in[2] == 15569 ? 8627 : 8629;
-                uint32_t orig = nb++;
+                uint32_t orig = nb++, neg = nb++, dif = nb++;
                 uint32_t x1[] = {in[0], in[1], orig, in[3], in[4]};
-                uint32_t x2[] = {6u << 16 | oSel, 4, in[2], 9093, gi, orig};
-                if (!put_n(&o, x1, 5) || !put_n(&o, x2, 6)) goto fail_gi;
+                uint32_t x2[] = {4u << 16 | oFNeg, 4, neg, orig};
+                uint32_t x3[] = {5u << 16 | oFAdd, 4, dif, gi, neg};
+                uint32_t x4[] = {8u << 16 | oExt, 4, in[2], 7473, 50, 9079, dif, orig};
+                if (!put_n(&o, x1, 5) || !put_n(&o, x2, 4) || !put_n(&o, x3, 5) || !put_n(&o, x4, 8)) goto fail_gi;
+                (*nfix)++;
+            } else if (oc == oFMul && len == 5 && (in[2] == 16240 || in[2] == 16249 || in[2] == 16252)) {
+                uint32_t raw = nb++, cl = nb++, den = nb++;
+                uint32_t x1[] = {in[0], in[1], raw, in[3], in[4]};
+                uint32_t x2[] = {8u << 16 | oExt, 4, cl, 7473, 81, raw, 7476, c100};
+                uint32_t x3[] = {8u << 16 | oExt, 4, den, 7473, 50, cl, crh, 7782};
+                uint32_t x4[] = {5u << 16 | oFDiv, 4, in[2], cl, den};
+                if (!put_n(&o, x1, 5) || !put_n(&o, x2, 8) || !put_n(&o, x3, 8) || !put_n(&o, x4, 5)) goto fail_gi;
                 (*nfix)++;
             } else {
                 if (!put_n(&o, in, len)) goto fail_gi;
             }
             i += len;
         }
-        if (*nfix != 3) goto fail_gi;
+        if (*nfix != 6) goto fail_gi;
+    } else if (key == 0x53c8ba46ed9e6078ULL && nw == 8784 && bound == 3855) {
+        // 53c8: skip broken Lod 1.0 3D froxel branch (3137 -> false) that blacked out distant stadium, and zero overbright 3D froxel in-scattering (3247/3249/3251 * 0.0) while keeping height/distance fog intact
+        if (!put_n(&o, w, 5)) goto fail_gi;
+        for (size_t i = 5; i < nw;) {
+            uint32_t oc = w[i] & 0xffff, len = w[i] >> 16; if (!len || i + len > nw) goto fail_gi;
+            const uint32_t *in = w + i;
+            if (oc == oFOGT && len == 5 && in[2] == 3137) {
+                uint32_t raw = nb++;
+                uint32_t x1[] = {in[0], in[1], raw, in[3], in[4]};
+                uint32_t x2[] = {5u << 16 | oLAnd, 183, 3137, raw, 1554};
+                if (!put_n(&o, x1, 5) || !put_n(&o, x2, 5)) goto fail_gi;
+                (*nfix)++;
+            } else if (oc == oFMul && len == 5 && (in[2] == 3247 || in[2] == 3249 || in[2] == 3251) && in[4] == 2454) {
+                uint32_t x[] = {in[0], in[1], in[2], in[3], 1598};
+                if (!put_n(&o, x, 5)) goto fail_gi;
+                (*nfix)++;
+            } else {
+                if (!put_n(&o, in, len)) goto fail_gi;
+            }
+            i += len;
+        }
+        if (*nfix != 4) goto fail_gi;
     } else {
         return NULL;
     }

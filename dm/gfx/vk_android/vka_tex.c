@@ -2810,6 +2810,16 @@ static void treg(int id, const tex_t *t, const view_t *v, int img) {
         int have = 0; for (int q = 0; q < g_nibuf; q++) have |= g_ibuf[q] == id;
         if (!have) { if (g_nibuf == g_ibufcap) { g_ibufcap = g_ibufcap ? 2 * g_ibufcap : 64; g_ibuf = realloc(g_ibuf, (size_t)g_ibufcap * sizeof *g_ibuf); } g_ibuf[g_nibuf++] = id; } }
     treg_ent *e = &g_treg[id]; e->t = *t; e->has_v = v != NULL; if (v) e->v = *v; e->img = (uint8_t)img; e->pgen = nvn_pool_live(t->pool, NULL, NULL);
+#ifndef DM_GAME_IMG_TWIN_MIN
+#define DM_GAME_IMG_TWIN_MIN 0
+#endif
+    { int twin_min = VKA_ENV("DM_VK_IMG_TWIN_MIN", DM_GAME_IMG_TWIN_MIN), is_buf = (v && v->set_target ? v->target : t->d.target) == NVN_TEXTURE_TARGET_BUFFER;
+      if (!is_buf && t->serial && (img || (e->t.d.flags & NVN_TEXTURE_FLAGS_IMAGE) || (twin_min > 0 && id >= twin_min))) {
+          e->t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+          for (int j = 1; j < g_ntreg; j++) if (g_treg[j].t.serial == t->serial) g_treg[j].t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+      } else if (!is_buf && t->serial) {
+          for (int j = 1; j < g_ntreg; j++) if (g_treg[j].t.serial == t->serial && (g_treg[j].img || (g_treg[j].t.d.flags & NVN_TEXTURE_FLAGS_IMAGE))) { e->t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; break; }
+      } }
     dirty(&g_tdirty, &g_ntd, &g_tdcap, &g_tdflag, 1 << 20, id);
     if (!g_tver) g_tver = calloc(1 << 20, sizeof *g_tver);
     if (g_tver) atomic_fetch_add_explicit(&g_tver[id], 1, memory_order_release);
@@ -2956,6 +2966,7 @@ static int img_storage_upgrade(vka_img *im, VkCommandBuffer cb, VkFormat need) {
     if (im->holds) { n->zold = im->zold; im->zold = n; }
     else vka_after(vka_fence_last() + 1, img_destroy, n);
     // Views made of the old image are gone with it: the recording memo (g_tgen) and the registered pool slots that name the image are made again
+    im->vtrack = 0; im->gpu_owned = 1;
     atomic_fetch_add_explicit(&g_tgen, 1, memory_order_release);
     int named = 0;
     for (int id = 1; id < g_ntreg; id++) { smap_ent *e = g_treg[id].t.serial ? map_get(g_treg[id].t.serial) : NULL; if (e && e->im == im) { dirty(&g_tdirty, &g_ntd, &g_tdcap, &g_tdflag, 1 << 20, id); named++; } }
@@ -3013,13 +3024,20 @@ static void write_tex_as(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, Vk
     if (want) g_pfb_st[id] &= (uint8_t)~PFB_WANT;
     vka_img *im = NULL;
     if (eager) {
+        smap_ent *se0 = e->t.serial ? map_get(e->t.serial) : NULL;
+        int had_im = se0 && se0->im;
         pthread_mutex_unlock(&g_tmu);
         nvn_pool_use(1);
         g_first_sampled = !e->img;   // (a texture ID in the sampled table: a first use here is a sample, nvn2_sampled_content)
         im = treg_dead(id, e) ? NULL : vka_tex_get(&e->t, cb);
         g_first_sampled = 0;
         nvn_pool_use(0);
-        if (im) { pthread_mutex_lock(&g_tmu); im->holds++; pthread_mutex_unlock(&g_tmu); }
+        if (im) {
+            pthread_mutex_lock(&g_tmu);
+            im->holds++;
+            if (!had_im && as_img) redirty_ids(im);
+            pthread_mutex_unlock(&g_tmu);
+        }
     } else {
         smap_ent *se = e->t.serial ? map_get(e->t.serial) : NULL;
         im = se ? se->im : NULL;
@@ -3062,7 +3080,7 @@ static void write_tex_as(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, Vk
     }
     im_unhold_locked(im);
     // (Pocket Dock: a texture read or written through the storage-image table is GPU content too, unless DM_VK_IMG_TWIN_GPU=0: its storage is not uploaded over what a shader wrote)
-    if (im && e->img && (!twin || VKA_ENV("DM_VK_IMG_TWIN_GPU", 0))) { pthread_mutex_unlock(&g_tmu); vka_img_written(im); pthread_mutex_lock(&g_tmu); }   // an image registration: shaders write it (vka_tex_id_view)
+    if (im && e->img && (!twin || as_img || im->mode == ST_ZERO || VKA_ENV("DM_VK_IMG_TWIN_GPU", 0))) { im->vtrack = 0; pthread_mutex_unlock(&g_tmu); vka_img_written(im); pthread_mutex_lock(&g_tmu); }   // an image registration: shaders write it (vka_tex_id_view)
     *ii = (VkDescriptorImageInfo){VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
     *w = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = IMG_DST_SET(e->img), .dstBinding = IMG_DST_BIND(e->img), .dstArrayElement = (uint32_t)id, .descriptorCount = 1,
                                 .descriptorType = e->img ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = ii};
@@ -3592,7 +3610,13 @@ void vka_tex_prepare(VkCommandBuffer cb) {
     // (Pocket Dock) DM_VK_SLOT_WAIT=1 (live): before the first slot write of a submission, the GPU work already handed to the queue is waited for. The table is single-buffered and
     // update-after-bind: a game that re-registers transient textures at the same IDs every frame (Cyberpunk 2077: ID 32069, its indirect diffuse light, is another texture each
     // frame) otherwise has frame N's draws on the GPU read the slot frame N+1's start rewrote (the lighting read an R8 target as its indirect light: shadows black)
-    int slot_wait = VKA_ENV("DM_VK_SLOT_WAIT", 0), waited = 0;
+#ifndef DM_GAME_IMG_TWIN_MIN
+#define DM_GAME_IMG_TWIN_MIN 0
+#endif
+#ifndef DM_GAME_SLOT_WAIT
+#define DM_GAME_SLOT_WAIT 0
+#endif
+    int slot_wait = VKA_ENV("DM_VK_SLOT_WAIT", DM_GAME_SLOT_WAIT), waited = 0, twin_min = VKA_ENV("DM_VK_IMG_TWIN_MIN", DM_GAME_IMG_TWIN_MIN);
 #define SLOT_FLUSH() do { if (slot_wait && !waited) { vka_wait_done(vka_fence_queued(), vka_hang_ns()); waited = 1; } vk.vkUpdateDescriptorSets(V.dev, (uint32_t)nw, w, 0, NULL); nw = 0; } while (0)
     for (int k = 0; k < g_ntd; k++) {
         int id = g_tdirty[k]; g_tdflag[id] = 0;
@@ -3602,7 +3626,7 @@ void vka_tex_prepare(VkCommandBuffer cb) {
         if (nw == BATCH) SLOT_FLUSH();
         // Pocket Dock: a texture registration with NVN's IMAGE flag is also an image by the same ID (NVN2 shaders write it through an image handle from memory:
         // Cyberpunk 2077's frame), so its storage view goes into the image table as well (DM_VK_IMG_TWIN=0: not)
-        if (!g_treg[id].img && ((g_treg[id].t.d.flags & NVN_TEXTURE_FLAGS_IMAGE) || (g_pfb_twin && id < (1 << 16) && g_pfb_twin[id])) && id < (int)g_nimg_slots && g_treg[id].t.d.target != NVN_TEXTURE_TARGET_BUFFER && VKA_ENV("DM_VK_IMG_TWIN", 1)) {
+        if (!g_treg[id].img && ((g_treg[id].t.d.flags & NVN_TEXTURE_FLAGS_IMAGE) || (g_pfb_twin && id < (1 << 16) && g_pfb_twin[id]) || (twin_min > 0 && id >= twin_min)) && id < (int)g_nimg_slots && g_treg[id].t.d.target != NVN_TEXTURE_TARGET_BUFFER && VKA_ENV("DM_VK_IMG_TWIN", 1)) {
             ser = 0; write_tex_as(id, cb, &w[nw], &ii[nw], &ser, 1);
             if (w[nw].pImageInfo->imageView && slot_put_locked(w[nw].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? 2 : (int)w[nw].dstBinding, id, w[nw].pImageInfo->imageView, ser, 2)) nw++;
             if (nw == BATCH) SLOT_FLUSH();

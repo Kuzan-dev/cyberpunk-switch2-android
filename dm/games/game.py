@@ -464,6 +464,8 @@ def header(g):
          *([f'#define DM_GAME_DLSS_LIFT {float(g.get("dlss_lift"))!r}f'] if g.get('dlss_lift', '') else []),   # (Pocket Dock) the DLSS stand-in's shadow lift (vka_dlss.c, DM_VK_DLSS_LIFT)
          *([f'#define DM_GAME_SHUFFLE_LDS {int(g.get("shuffle_lds"))}'] if g.get('shuffle_lds', '') else []),   # (Pocket Dock) default for DM_VK_SHUFFLE_LDS (vka_shader.c)
          *([f'#define DM_GAME_CP77_GI_FIX {int(g.get("cp77_gi_fix"))}'] if g.get('cp77_gi_fix', '') else []),   # (Pocket Dock) built-in CP77 GI SPIR-V fixes (vka_shader.c / vka_spvpatch.c)
+         *([f'#define DM_GAME_IMG_TWIN_MIN {int(g.get("img_twin_min"))}'] if g.get('img_twin_min', '') else []),   # (Pocket Dock) UAV texture pool base ID for eager storage-image table population (vka_tex.c)
+         *([f'#define DM_GAME_SLOT_WAIT {int(g.get("slot_wait"))}'] if g.get('slot_wait', '') else []),   # (Pocket Dock) wait for queued GPU work before rewriting single-buffered descriptor table slots (vka_tex.c)
          *([f'#define DM_GAME_BLOOM_SCALE "{g.get("bloom_scale")}"'] if g.get('bloom_scale', '') else []),   # (Pocket Dock) a uniform the stand-in's gain also scales (vka_shader.c ub_scale)
          *([f'#define DM_GAME_FS_CLAMP "{g.get("fs_clamp")}"'] if g.get('fs_clamp', '') else []),   # (Pocket Dock) fs_finite shaders capped too (vka_shader.c fs_clamp)
          *([f'#define DM_GAME_FS_FINITE "{g.get("fs_finite")}"'] if g.get('fs_finite', '') else []),   # (Pocket Dock) pixel shaders whose outputs are made finite (vka_shader.c fs_finite, DM_VK_FS_FINITE)   # (Pocket Dock) the DLSS stand-in's default scene gain (vka_dlss.c, DM_VK_DLSS_GAIN)   # without the key: by the SDK version (hle_nvn.c nvn_api)

@@ -19,12 +19,16 @@ shader_versions	v393216
 dlss_standin	1
 # Pocket Dock: FP32 adds / muls are translated NoContraction (the guest GPU never fused them): fused on Turnip, the deferred lighting's ambient term burnt the frame white (2026-11-19)
 shader_xlate_reduced	0
-# Pocket Dock: the stand-in multiplies the scene by this (DM_VK_DLSS_GAIN overrides); 4 balances night and midday cleanly once real GI is active (2026-11-20)
-dlss_gain	4
+# Pocket Dock: native 1.0x exposure now that BRDF LUT (img_twin_min 33024), real GI, and specular clamp are active (2026-11-21)
+dlss_gain	1
 # Pocket Dock: Turnip's SHUFFLE_LDS variant 4 of a079 places subgroupBarrier() inside a divergent branch, corrupting surfel GI; use native subgroup shuffles (2026-11-20)
 shuffle_lds	0
 # Pocket Dock: built-in GI fixes for a079 (no indirect feedback + NaN/clamp), 2d95 (workgroup barriers), and 7c32 (diffuse 9ee33 GI select) (2026-11-20)
 cp77_gi_fix	1
+# Pocket Dock: REDengine registers UAV storage images at texture pool IDs >= 33024 (0x8100) via RegisterTexture with flags=0; populate their storage views before frame 0 so one-shot startup compute shaders (like the 128x64 BRDF LUT at ID 33119 / SRV 32937) are not dropped into a null descriptor (2026-11-21)
+img_twin_min	33024
+# Pocket Dock: wait for queued GPU work before overwriting single-buffered descriptor table slots (prevents Frame N+1 from overwriting transient GI slot ID 32069 with an R16F texture mid-draw, which caused full-screen red flashes on jump/turn) (2026-11-21)
+slot_wait	1
 # ---- Files ----
 # main imports nothing from subsdk0 (CUDA / NvRm) or subsdk1 (NGX) that the host does not supply (dm/games/profile_guess.py modules)
 modules	main sdk
@@ -48,9 +52,9 @@ recommend	driver.id=8	driver=18
 #dlss_lift	0.7
 # Pocket Dock: pixel shaders whose float outputs store 0 for NaN / infinite components (DM_VK_FS_FINITE): every pass DM_VK_NANSCAN found writing them (sky GI, fog, light,
 # bloom chain); an infinity in the bloom veiled the whole day picture white and the sky came out black (2026-11-20)
-fs_finite	b50a01ccb8b8f042,2c324be93b4e2c29,e2ee2d9d120d99bc,dabc51b5d6f4fb63,5dac7b6bc1e6e45a,fe63de81af690743,5cb391d343761de9,697d69aa44b2ad32,c958bd156e2632dc,16503584ad1e68db,2f08c76f6c3ced61,53c8ba46ed9e6078,c746b86a7c430b3c
+fs_finite	b50a01ccb8b8f042,2c324be93b4e2c29,e2ee2d9d120d99bc,dabc51b5d6f4fb63,5dac7b6bc1e6e45a,fe63de81af690743,5cb391d343761de9,697d69aa44b2ad32,c958bd156e2632dc,16503584ad1e68db,2f08c76f6c3ced61,53c8ba46ed9e6078,c746b86a7c430b3c,7c323321e98cd2ae,9ee33abcb68f3445,d746c1153232d477,b6cd5a77da7e017d,55b50c3b503161da
 # Pocket Dock: the tonemap's bloom weight c9[0].xyz (e6033950, binding 261) times the stand-in's gain, so lamps and neons keep their glow against the lifted scene (DM_VK_BLOOM_SCALE), 2026-11-20
 # (off 2026-11-20 04:55: ×2-×6 veils the day picture white, 143-195 against 68; mechanism kept: DM_VK_BLOOM_SCALE=e6033950bfef58e9:261:0:7[:factor])
 #bloom_scale	e6033950bfef58e9:261:0:7
-# Pocket Dock: the fog 53c8 also capped at 1000 (DM_VK_FS_CLAMP): it wrote >5000 over ~15 % of the screen for a frame when the camera moved fast (a jump), a white-purple bloom flash, 2026-11-20
-fs_clamp	53c8ba46ed9e6078:1000
+# Pocket Dock: cap fog/GI/lighting/emissive outputs (DM_VK_FS_CLAMP) so fast camera motion never spikes into the bloom chain (2026-11-21)
+fs_clamp	53c8ba46ed9e6078:16,7c323321e98cd2ae:16,9ee33abcb68f3445:16,d746c1153232d477:16,b6cd5a77da7e017d:16,55b50c3b503161da:16,c746b86a7c430b3c:16,c958bd156e2632dc:16,dabc51b5d6f4fb63:16,16503584ad1e68db:16,697d69aa44b2ad32:16,b50a01ccb8b8f042:16,2c324be93b4e2c29:16,e2ee2d9d120d99bc:16,5dac7b6bc1e6e45a:16,fe63de81af690743:16
