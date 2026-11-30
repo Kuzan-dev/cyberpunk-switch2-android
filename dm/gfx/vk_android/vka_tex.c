@@ -789,10 +789,12 @@ int vka_tex_gml_take(VkDescriptorBufferInfo *bi) {   // 0 = no log free (the cal
 }
 static int img_by_mem(const void *a, const void *b) { uintptr_t x = (uintptr_t)(*(vka_img *const *)a)->mem, y = (uintptr_t)(*(vka_img *const *)b)->mem; return x < y ? -1 : x > y; }
 static void gw_grow(void) { if (g_ngw == g_gwcap) { g_gwcap = g_gwcap ? 2 * g_gwcap : 256; g_gw = realloc(g_gw, (size_t)g_gwcap * sizeof *g_gw); } }
-typedef struct { uint64_t fence, lo[DMSH_GMEM_MAP_ENTRIES], hi[DMSH_GMEM_MAP_ENTRIES], bda[DMSH_GMEM_MAP_ENTRIES]; int nchunks; } gml_ctx;
+uint64_t vka_mem_gen(void);
+typedef struct { uint64_t fence, mem_gen, lo[DMSH_GMEM_MAP_ENTRIES], hi[DMSH_GMEM_MAP_ENTRIES], bda[DMSH_GMEM_MAP_ENTRIES]; int nchunks; } gml_ctx;
 static void gml_entry(void *arg, int k) {   // the bitmap: table entry k (1 + the chunk's index, as gmem_map numbers them) was written through
     gml_ctx *c = arg;
-    if (c->nchunks < 0) c->nchunks = vka_mem_chunks(c->lo, c->hi, c->bda, DMSH_GMEM_MAP_ENTRIES - 1);
+    uint64_t mg = vka_mem_gen();
+    if (c->nchunks < 0 || c->mem_gen != mg) { c->nchunks = vka_mem_chunks(c->lo, c->hi, c->bda, DMSH_GMEM_MAP_ENTRIES - 1); c->mem_gen = mg; }
     if (k - 1 >= c->nchunks) return;
     uint64_t a = c->lo[k - 1], b = c->hi[k - 1];
     for (int j = g_ngw - 1; j >= 0 && j >= g_ngw - 32; j--) if (g_gw[j].kind == GW_OPAQUE && g_gw[j].lo <= a && g_gw[j].hi >= b) return;
@@ -804,11 +806,14 @@ static void gml_page(void *arg, uint64_t a) {   // the page-hash set of an older
 }
 static void gml_poll(void) {   // caller holds g_tmu
     uint64_t done = vka_done();
-    static gml_ctx c; c.nchunks = -1;   // (the chunks are read once a poll, at the first entry: gmem_map's numbering of this moment)
+    static gml_ctx c = {.nchunks = -1};
+    uint32_t tmp[VKA_GML_MAX_BYTES / 4];
     for (int i = 0; i < GML_N; i++) {
         if (!g_gml[i].used || !g_gml[i].fence || g_gml[i].fence > done) continue;
         c.fence = g_gml[i].fence;
-        int full = vka_gml_walk((const uint32_t *)g_gml[i].s.ptr, g_gml[i].differs, gml_entry, gml_page, &c); g_gml_full += full;
+        uint32_t nb = vka_gml_bytes(g_gml[i].differs);
+        memcpy(tmp, g_gml[i].s.ptr, nb);
+        int full = vka_gml_walk(tmp, g_gml[i].differs, gml_entry, gml_page, &c); g_gml_full += full;
         if (full) VRED_ONCE("a raw global memory write log ran out of slots: some stores are not followed into textures");
         g_gml[i].used = 0;
     }
@@ -2571,13 +2576,18 @@ static void pfb_consume_locked(void) {
             pthread_mutex_unlock(&g_tmu); vka_wait_done(oldest, vka_hang_ns()); pthread_mutex_lock(&g_tmu); }
     }
     uint64_t done = vka_done(), frame = vka_frame(), fence = vka_fence_last();
+    static uint8_t pfb_tmp[PFB_ALL];
     for (int k = 0; k < PFB_RING; k++) {
         if (!g_pfb_r[k].busy || g_pfb_r[k].fence > done) continue;
-        const uint32_t *wd = (const uint32_t *)(g_pfb_ring.ptr + (size_t)k * PFB_ALL);
-        for (uint32_t i = 0, nw = g_pfb_r[k].n / 4; i < nw; i++)
+        uint32_t nb = g_pfb_r[k].n;
+        uint32_t ni = nb < PFB_IBYTES ? nb : PFB_IBYTES;
+        memcpy(pfb_tmp, g_pfb_ring.ptr + (size_t)k * PFB_ALL, nb);
+        const uint32_t *wd = (const uint32_t *)pfb_tmp;
+        for (uint32_t i = 0, nw = nb / 4; i < nw; i++)
             for (uint32_t x = wd[i]; x; x &= x - 1) pfb_hit((int)(i * 32 + (uint32_t)__builtin_ctz(x)), frame, fence);
-        const uint32_t *wi = (const uint32_t *)(g_pfb_ring.ptr + (size_t)k * PFB_ALL + PFB_BYTES);   // the image table's IDs (Pocket Dock)
-        for (uint32_t i = 0, nw = (g_pfb_r[k].n < PFB_IBYTES ? g_pfb_r[k].n : PFB_IBYTES) / 4; i < nw; i++)
+        memcpy(pfb_tmp, g_pfb_ring.ptr + (size_t)k * PFB_ALL + PFB_BYTES, ni);   // the image table's IDs (Pocket Dock)
+        const uint32_t *wi = (const uint32_t *)pfb_tmp;
+        for (uint32_t i = 0, nw = ni / 4; i < nw; i++)
             for (uint32_t x = wi[i]; x; x &= x - 1) pfb_ihit((int)(i * 32 + (uint32_t)__builtin_ctz(x)));
         g_pfb_r[k].busy = 0; g_pfb_nrb++;
     }
@@ -2761,15 +2771,17 @@ static void dshadow_copy(VkCommandBuffer cb) {   // each shadow refreshed from i
 }
 // (Pocket Dock) every image buffer registration's slot in the image buffers' table, written when its texel buffer view changed (a segment remade: vka_tbuf.c retires views)
 static void ibuf_fill(void) {
-    if (!g_img_own || !g_nibuf_slots || !g_img_set || !VKA_ENV("DM_VK_IMGBUF", 1)) return;
+    if (!g_img_own || !g_nibuf_slots || !g_img_set || !g_nibuf || !VKA_ENV("DM_VK_IMGBUF", 1)) return;
     pthread_mutex_lock(&g_tmu); int n = g_nibuf, *ids = n ? malloc((size_t)n * sizeof *ids) : NULL; if (ids) memcpy(ids, g_ibuf, (size_t)n * sizeof *ids);
     if (!g_ibuf_last) g_ibuf_last = calloc(1u << 16, sizeof *g_ibuf_last); pthread_mutex_unlock(&g_tmu);
     if (!ids || !g_ibuf_last) { free(ids); return; }
     static uint64_t nset; static int logged;
+    const char *sk = getenv("DM_VK_IMGBUF_SKIP");
+    int hostmem = VKA_ENV("DM_VK_IMGBUF_HOSTMEM", 0);
     for (int q = 0; q < n; q++) {
         int id = ids[q]; if (id <= 0 || (uint32_t)id >= g_nibuf_slots || id >= (1 << 16)) continue;
-        { const char *sk = getenv("DM_VK_IMGBUF_SKIP"); char t[16]; snprintf(t, sizeof t, "%d", id); if (sk && strstr(sk, t)) continue; }   // (diagnostic: those image IDs left null)
-        { uint64_t a = 0; uint32_t el = 0; int fm = 0; if (vka_tex_id_buffer(id, &a, &el, &fm) && (a < 0x4000000000ull || a >= 0x5200000000ull) && VKA_ENV("DM_VK_IMGBUF_HOSTMEM", 0) == 0) continue; }   // (a buffer outside the guest block: a file-backed shader-code pool; left null)
+        if (sk && *sk) { char t[16]; snprintf(t, sizeof t, "%d", id); if (strstr(sk, t)) continue; }   // (diagnostic: those image IDs left null)
+        if (!hostmem) { uint64_t a = 0; uint32_t el = 0; int fm = 0; if (vka_tex_id_buffer(id, &a, &el, &fm) && (a < 0x4000000000ull || a >= 0x5200000000ull)) continue; }   // (a buffer outside the guest block: a file-backed shader-code pool; left null)
         VkBufferView v = vka_tbuf_view(id, 1);
         if (g_ibuf_own && g_ibuf_float && v) {   // (the float table's slot: the float twin view, written when it changed)
             if (!g_ibuf_lastf) g_ibuf_lastf = calloc(1u << 16, sizeof *g_ibuf_lastf);
@@ -3101,14 +3113,14 @@ static void write_tex_as(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, Vk
 static vkps g_sv[3];   // bindings 0 (sampled) and 2 (images) (vka_poolslot.h)
 static uint64_t g_slot_bindw;   // slots written with a binding's own view (DM_VK_POOL_SLOT_BIND=1)
 void vka_tex_slot_counts(uint64_t *writes, uint64_t *changes) { pthread_mutex_lock(&g_tmu); *writes = g_sv[0].writes + g_sv[2].writes; *changes = g_sv[0].changes + g_sv[2].changes; pthread_mutex_unlock(&g_tmu); }
-// Slot id of binding b will hold v: 1 = write it (another view than it holds, or not known yet), 0 = it holds v already. why: 1 a binding, 2 a submission's start
+// Slot id of binding b will hold v: 2 = overwrite existing view (old != NULL), 1 = first write (old == NULL), 0 = it holds v already. why: 1 a binding, 2 a submission's start
 static int slot_put_locked(int b, int id, VkImageView v, uint64_t serial, int why) {
     if (b < 0 || b > 2 || id <= 0 || !v) return v != VK_NULL_HANDLE;
     const void *old = NULL;
     if (!vkps_put(&g_sv[b], (uint32_t)id, (const void *)v, serial, &old)) return 0;
     { static _Atomic int n; if (b == 2 && atomic_fetch_add(&n, 1) < VKA_ENV("DM_VK_IMGSLOT_LOG", 0)) VLOG("image table slot %d ← serial %llu view %p (why %d) frame %llu", id, (unsigned long long)serial, (void *)v, why, (unsigned long long)vka_frame()); }
     if (old) vka_qtrace(QT_SLOT, (uint64_t)why, 0, (uint64_t)(uintptr_t)old, (uint32_t)b, (uint32_t)id, 0, 0, (const volatile void *)v);
-    return 1;
+    return old ? 2 : 1;
 }
 // ---------- Per-draw lookups (vka_draw.c) ----------
 // A shader's binding names the shape it samples (dim: SPIR-V Dim, array, multisample, sampled type): the view is made in that shape when the image allows it, else none
@@ -3417,11 +3429,15 @@ VkSampler vka_samp_default(void) {
 }
 
 void vka_tex_prepare(VkCommandBuffer cb) {
+    int pprof = VKA_ENV("DM_VK_PREP_PROF", 0);
+    uint64_t pt0 = pprof ? now_ns() : 0, pt1, pt2, pt2b, pt3, pt4, pt5, pt6;
+    static uint64_t pp_n, pp_pfb, pp_redo, pp_gml, pp_ngw, pp_scan, pp_ntd, pp_ibuf, pp_fscans, pp_ntd_tot, pp_ngw_tot, pp_nby_last;
     bindless_init();
     nvn_pool_use(1);   // the re-uploads below read guest storage: no pool is finalized (and unmapped) under them. Taken before g_tmu, as write_tex does
     pthread_mutex_lock(&g_tmu);
     pfb_consume_locked();   // the texture IDs read through the pool in submissions done: their images stamped used, null slots written again with their images ("Texture pool reads")
     vka_tex_prune_locked();   // (the limit measured again every 60 frames; nothing to do under it)
+    pt1 = pprof ? now_ns() : 0;
     int n_up = 0;
     for (int i = 0; i < g_nredo; i++) {   // CPU writes to textures that already have an image (WriteTexels): from now on they follow their storage
         smap_ent *e = map_get(g_redo[i]); vka_img *im = e ? e->im : NULL;
@@ -3474,8 +3490,11 @@ void vka_tex_prepare(VkCommandBuffer cb) {
     }
     g_nreg_writes = 0;
     if (any_rw) vka_barrier(cb);
+    pt2 = pprof ? now_ns() : 0;
+    if (pprof) pp_ngw_tot += (uint64_t)g_ngw;
     // GPU writes whose submission is done: the images over them that did not get their bytes are uploaded again (see gw_t above)
     gml_poll();
+    pt2b = pprof ? now_ns() : 0;
     if (vka_nan_on()) watch_scan(cb);
     static uint64_t nprep, kinds[4], ntake; nprep++;
     if (vka_nan_on()) { for (int i = 0; i < g_ngw; i++) if (g_gw[i].fence && g_gw[i].fence <= vka_done()) kinds[g_gw[i].kind]++;
@@ -3487,7 +3506,7 @@ void vka_tex_prepare(VkCommandBuffer cb) {
         // all of them again (DM_VK_GW_SORT_KEEP, live, default 1; 0: filtered and sorted at each, as before). Which of them take part (from_mem, gpu_owned, vpool, a dead
         // pool can change) is checked at each use, and the scan's reach (maxsz) is the largest of those that take part, as before; images at one address keep an order qsort
         // does not promise either way
-        static vka_img **by; static int bycap, nall; static uint64_t by_gen = ~0ull; int nby = 0; uint64_t maxsz = 0, done = vka_done(); int k = 0, any = 0;
+        static vka_img **by; static uint64_t *by_maxend; static int bycap, nall; static uint64_t by_gen = ~0ull; int nby = 0; uint64_t maxsz = 0, done = vka_done(); int k = 0, any = 0;
         int keep = VKA_ENV("DM_VK_GW_SORT_KEEP", 1) != 0;
         // Pocket Dock: a small GPU-written image (DM_VK_GW_SMALL_OWNED bytes, default 4096) still takes a done store into its storage: Cyberpunk 2077's luminance
         // histogram (256x1 R32UI) is summed by global atomics into its storage after the GPU wrote the image, and was never read again: the exposure stayed stuck
@@ -3497,10 +3516,21 @@ void vka_tex_prepare(VkCommandBuffer cb) {
         #define GW_TAKES(im) (((im)->from_mem || GW_SMALL(im)) && GW_OWNED_OK(im) && (im)->mem && !(im)->vpool && !img_pool_dead(im))
         for (int i = 0; i < g_ngw && !any; i++) any = g_gw[i].fence && g_gw[i].fence <= done;
         if (any) {
-            if (bycap < g_nlive) { bycap = g_nlive + 256; by = realloc(by, (size_t)bycap * sizeof *by); by_gen = ~0ull; }
+            if (bycap < g_nlive) { bycap = g_nlive + 256; by = realloc(by, (size_t)bycap * sizeof *by); by_maxend = realloc(by_maxend, (size_t)bycap * sizeof *by_maxend); by_gen = ~0ull; }
             if (keep) {
-                if (by_gen != g_live_gen) { nall = 0; for (int j = 0; j < g_nlive; j++) if (g_live[j]->mem) by[nall++] = g_live[j]; qsort(by, (size_t)nall, sizeof *by, img_by_mem); by_gen = g_live_gen; }
-                nby = nall; for (int j = 0; j < nby; j++) if (GW_TAKES(by[j]) && by[j]->L.size > maxsz) maxsz = by[j]->L.size;
+                if (by_gen != g_live_gen) {
+                    nall = 0;
+                    for (int j = 0; j < g_nlive; j++) {
+                        vka_img *im = g_live[j];
+                        if (im->mem && !im->vpool && GW_OWNED_OK(im)) by[nall++] = im;
+                    }
+                    qsort(by, (size_t)nall, sizeof *by, img_by_mem);
+                    uint64_t mx = 0;
+                    for (int j = 0; j < nall; j++) { uint64_t end = (uint64_t)(uintptr_t)by[j]->mem + by[j]->L.size; if (end > mx) mx = end; by_maxend[j] = mx; }
+                    by_gen = g_live_gen;
+                }
+                nby = nall;
+                if (pprof) pp_nby_last = (uint64_t)nby;
             } else {
                 by_gen = ~0ull;
                 for (int j = 0; j < g_nlive; j++) { vka_img *im = g_live[j]; if (GW_TAKES(im)) { by[nby++] = im; if (im->L.size > maxsz) maxsz = im->L.size; } }
@@ -3512,7 +3542,7 @@ void vka_tex_prepare(VkCommandBuffer cb) {
             if (!w->fence || w->fence > done) { g_gw[k++] = *w; continue; }
             int lo = 0, hi = nby;   // the first image starting at or after the write's end
             while (lo < hi) { int m = (lo + hi) / 2; if ((uint64_t)(uintptr_t)by[m]->mem < w->hi) lo = m + 1; else hi = m; }
-            for (int j = lo - 1; j >= 0 && (uint64_t)(uintptr_t)by[j]->mem + maxsz > w->lo; j--) {
+            for (int j = lo - 1; j >= 0 && (keep ? by_maxend[j] > w->lo : (uint64_t)(uintptr_t)by[j]->mem + maxsz > w->lo); j--) {
                 vka_img *im = by[j]; uint64_t a = (uint64_t)(uintptr_t)im->mem;
                 if (w->lo >= a + im->L.size || im->gw_seen >= w->seq || !GW_OWNED_OK(im)) continue;
                 if (keep && !GW_TAKES(im)) continue;
@@ -3529,6 +3559,7 @@ void vka_tex_prepare(VkCommandBuffer cb) {
         #undef GW_SMALL
         g_ngw = k;
     }
+    pt3 = pprof ? now_ns() : 0;
     // Tracked images whose pages the CPU wrote since their last upload (a write to a protected page moves the dirty clock, so nothing is scanned while it stands still)
     // Sparse pools' textures also when a mapping request came since (the page table's generation moved)
     // Video pictures: the scan below runs when a picture was written into a video pool or a pool came or went since the last one (before 2026-11-10 every live image
@@ -3539,6 +3570,7 @@ void vka_tex_prepare(VkCommandBuffer cb) {
     static int g_wbf_wait; static uint64_t g_wbf_up, g_wbf_waits; int g_wbf_on = VKA_ENV("DM_VK_WB_FOLLOW", 1) != 0; uint64_t done = vka_done();   // g_wbf_wait: a GPU-written linear texture waited for its copy-back in the last scan
     int full_scan = now != seen || vnow != vseen || vid_new;   // (else the scan runs only for the images that waited for a copy-back: vka_wbfollow.h wbf_visit)
     if (full_scan || g_wbf_wait) {
+        if (pprof && full_scan) pp_fscans++;
         seen = now; vseen = vnow; vw_seen = vw; ve_seen = ve; g_wbf_wait = 0;
         for (int i = 0; i < g_nlive; i++) {
             vka_img *im = g_live[i];
@@ -3553,6 +3585,7 @@ void vka_tex_prepare(VkCommandBuffer cb) {
                     if (!im->d.stride) im->d.stride = vs;
                     im->track = 1;
                     im->gpu_owned = 0;
+                    g_live_gen++;
                     for (int id = 1; id < g_ntreg; id++) {
                         if (g_treg[id].t.serial == im->serial) {
                             g_treg[id].t.d.flags |= NVN_TEXTURE_FLAGS_LINEAR;
@@ -3605,6 +3638,8 @@ void vka_tex_prepare(VkCommandBuffer cb) {
         }
     }
     nvn_pool_use(0);   // (write_tex takes it again for each ID, after letting g_tmu go: never twice on one thread)
+    pt4 = pprof ? now_ns() : 0;
+    if (pprof) pp_ntd_tot += (uint64_t)g_ntd;
     if (!g_set) { g_ntd = g_nsd = 0; if (g_tdflag) memset(g_tdflag, 0, 1 << 20); if (g_sdflag) memset(g_sdflag, 0, 4096 * 4); pthread_mutex_unlock(&g_tmu); return; }
     enum { BATCH = 64 }; VkWriteDescriptorSet w[BATCH]; VkDescriptorImageInfo ii[BATCH]; int nw = 0;
     // (Pocket Dock) DM_VK_SLOT_WAIT=1 (live): before the first slot write of a submission, the GPU work already handed to the queue is waited for. The table is single-buffered and
@@ -3616,19 +3651,21 @@ void vka_tex_prepare(VkCommandBuffer cb) {
 #ifndef DM_GAME_SLOT_WAIT
 #define DM_GAME_SLOT_WAIT 0
 #endif
-    int slot_wait = VKA_ENV("DM_VK_SLOT_WAIT", DM_GAME_SLOT_WAIT), waited = 0, twin_min = VKA_ENV("DM_VK_IMG_TWIN_MIN", DM_GAME_IMG_TWIN_MIN);
-#define SLOT_FLUSH() do { if (slot_wait && !waited) { vka_wait_done(vka_fence_queued(), vka_hang_ns()); waited = 1; } vk.vkUpdateDescriptorSets(V.dev, (uint32_t)nw, w, 0, NULL); nw = 0; } while (0)
+    int slot_wait = VKA_ENV("DM_VK_SLOT_WAIT", DM_GAME_SLOT_WAIT), waited = 0, need_wait = 0, twin_min = VKA_ENV("DM_VK_IMG_TWIN_MIN", DM_GAME_IMG_TWIN_MIN);
+#define SLOT_FLUSH() do { if (((slot_wait == 1) || (slot_wait == 2 && need_wait)) && !waited) { vka_wait_done(vka_fence_queued(), vka_hang_ns()); waited = 1; } vk.vkUpdateDescriptorSets(V.dev, (uint32_t)nw, w, 0, NULL); nw = 0; need_wait = 0; } while (0)
     for (int k = 0; k < g_ntd; k++) {
         int id = g_tdirty[k]; g_tdflag[id] = 0;
         if (id >= (int)(g_treg[id].img ? g_nimg_slots : g_ntex_slots)) { VRED_ONCE("texture ID %d beyond the table", id); continue; }
         uint64_t ser = 0; write_tex(id, cb, &w[nw], &ii[nw], &ser);
-        if (w[nw].pImageInfo->imageView && slot_put_locked(w[nw].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? 2 : (int)w[nw].dstBinding, id, w[nw].pImageInfo->imageView, ser, 2)) nw++;   // (a slot that holds that view already: not written again)
+        int put = w[nw].pImageInfo->imageView ? slot_put_locked(w[nw].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? 2 : (int)w[nw].dstBinding, id, w[nw].pImageInfo->imageView, ser, 2) : 0;
+        if (put) { if (put == 2) need_wait = 1; nw++; }   // (a slot that holds that view already: not written again)
         if (nw == BATCH) SLOT_FLUSH();
         // Pocket Dock: a texture registration with NVN's IMAGE flag is also an image by the same ID (NVN2 shaders write it through an image handle from memory:
         // Cyberpunk 2077's frame), so its storage view goes into the image table as well (DM_VK_IMG_TWIN=0: not)
         if (!g_treg[id].img && ((g_treg[id].t.d.flags & NVN_TEXTURE_FLAGS_IMAGE) || (g_pfb_twin && id < (1 << 16) && g_pfb_twin[id]) || (twin_min > 0 && id >= twin_min)) && id < (int)g_nimg_slots && g_treg[id].t.d.target != NVN_TEXTURE_TARGET_BUFFER && VKA_ENV("DM_VK_IMG_TWIN", 1)) {
             ser = 0; write_tex_as(id, cb, &w[nw], &ii[nw], &ser, 1);
-            if (w[nw].pImageInfo->imageView && slot_put_locked(w[nw].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? 2 : (int)w[nw].dstBinding, id, w[nw].pImageInfo->imageView, ser, 2)) nw++;
+            int put2 = w[nw].pImageInfo->imageView ? slot_put_locked(w[nw].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? 2 : (int)w[nw].dstBinding, id, w[nw].pImageInfo->imageView, ser, 2) : 0;
+            if (put2) { if (put2 == 2) need_wait = 1; nw++; }
             if (nw == BATCH) SLOT_FLUSH();
         }
     }
@@ -3646,8 +3683,20 @@ void vka_tex_prepare(VkCommandBuffer cb) {
     g_nsd = 0;
     if (nw) vk.vkUpdateDescriptorSets(V.dev, (uint32_t)nw, w, 0, NULL);
     pthread_mutex_unlock(&g_tmu);
+    pt5 = pprof ? now_ns() : 0;
     ibuf_fill();
     dshadow_copy(cb);
+    if (pprof) {
+        pt6 = now_ns();
+        pp_n++; pp_pfb += pt1 - pt0; pp_redo += pt2 - pt1; pp_gml += pt2b - pt2; pp_ngw += pt3 - pt2b; pp_scan += pt4 - pt3; pp_ntd += pt5 - pt4; pp_ibuf += pt6 - pt5;
+        if (pp_n >= 300) {
+            VLOG("prep prof (%llu calls, nlive %d, nby %llu, fscans %llu, ngw %llu, ntd %llu): pfb %.2f redo %.2f gml %.2f ngw %.2f scan %.2f ntd %.2f ibuf+ds %.2f ms total (per call: %.1f us)",
+                 (unsigned long long)pp_n, g_nlive, (unsigned long long)pp_nby_last, (unsigned long long)pp_fscans, (unsigned long long)pp_ngw_tot, (unsigned long long)pp_ntd_tot,
+                 pp_pfb / 1e6, pp_redo / 1e6, pp_gml / 1e6, pp_ngw / 1e6, pp_scan / 1e6, pp_ntd / 1e6, pp_ibuf / 1e6,
+                 (pp_pfb + pp_redo + pp_gml + pp_ngw + pp_scan + pp_ntd + pp_ibuf) / 1e3 / (double)pp_n);
+            pp_n = pp_pfb = pp_redo = pp_gml = pp_ngw = pp_scan = pp_ntd = pp_ibuf = pp_fscans = pp_ntd_tot = pp_ngw_tot = 0;
+        }
+    }
     { char zl[256]; if (vka_env_str("DM_VK_IMGBUF_ZERO", zl, sizeof zl)) {   // (Pocket Dock diagnostic: zero element 0 of those image buffers at each submission's start)
         for (char *q = zl; *q;) { char *e; long id = strtol(q, &e, 10); if (e == q) break; q = *e ? e + 1 : e;
             uint64_t a = 0; uint32_t el = 0; int fm = 0; VkBuffer b; VkDeviceSize o;

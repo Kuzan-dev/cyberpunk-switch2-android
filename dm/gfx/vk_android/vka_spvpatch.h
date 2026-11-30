@@ -44,7 +44,7 @@ int vka_spv_fout_comps(const uint32_t *w, size_t nw, uint8_t comp[8]);
 // alpha_spec: the SpecId of the alpha test's function (DMSH_VK_SPEC_ALPHA_FUNC). A malloc'd copy (*out_nw words; *sites the reads given code; *early 0 no mode added,
 // 1 added and right for every pipeline without alpha to coverage, 2 added and right only with the alpha test off too); NULL with err empty when the module reads no pool,
 // NULL with the reason in err when it cannot take the code (the module is then used as it is: its pool reads report nothing)
-enum { VKA_PFB_VTX_STORES = 1, VKA_PFB_EARLY = 2 };
+enum { VKA_PFB_VTX_STORES = 1, VKA_PFB_EARLY = 2, VKA_PFB_NO_REPORT = 4 };
 extern int vka_spv_int_fetch_on, vka_spv_int_gather_on, vka_spv_int_store_on, vka_spv_int_store_last;   // Pocket Dock: vka_spv_pool_fb first rewrites float fetches of pool images used only as integer bits into uint fetches (DM_VK_INT_FETCH)
 extern uint32_t vka_spv_img_set, vka_spv_img_binding, vka_spv_ibuf_set, vka_spv_ibuf_binding;   // Pocket Dock: where vka_spv_pool_fb moves the storage-image table (set 1 binding 2) to (vka_tex.c bindless_init)
 uint32_t *vka_spv_pool_fb(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_binding, uint32_t fb_set, uint32_t fb_binding, unsigned flags, uint32_t alpha_spec, size_t *out_nw, int *sites, int *early, char *err, size_t errn);
@@ -54,3 +54,5 @@ uint32_t *vka_spv_pool_fb(const uint32_t *w, size_t nw, uint32_t set, uint32_t t
 uint32_t *vka_spv_input_remap(const uint32_t *w, size_t nw, uint64_t map, size_t *out_nw, uint32_t *moved, uint32_t *consts, char *err, size_t errn);
 // Cyberpunk 2077 GI pipeline fixes (a079 no-indirect + NaN/clamp, 2d95 missing workgroup barriers, 7c32 diffuse 9ee33 GI select). Returns NULL if key/module not matched.
 uint32_t *vka_spv_cp77_gi_fix(uint64_t key, const uint32_t *w, size_t nw, size_t *out_nw, int *nfix);
+// Strip OpDecorate %id NoContraction (42) to unlock FMA fusion on Turnip/Adreno when shaders were translated with shader_xlate_reduced 0.
+uint32_t *vka_spv_strip_nocontract(const uint32_t *w, size_t nw, size_t *out_nw, int *nfix);

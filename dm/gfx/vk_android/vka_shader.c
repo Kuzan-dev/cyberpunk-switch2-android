@@ -263,7 +263,8 @@ static _Atomic uint64_t g_pfb_mods, g_pfb_sites, g_pfb_early, g_pfb_blind;
 static VkResult VKAPI_CALL csm_pfb(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *m) {
     unsigned fl = vka_tex_pfb_flags();
     vka_spv_int_fetch_on = VKA_ENV("DM_VK_INT_FETCH", 1); vka_spv_int_gather_on = VKA_ENV("DM_VK_INT_GATHER", 0); vka_spv_int_store_on = VKA_ENV("DM_VK_INT_STORE", 1);
-    if (!fl || !ci || !ci->pCode || ci->codeSize < 20) return g_csm_next(d, ci, a, m);
+    if (!ci || !ci->pCode || ci->codeSize < 20) return g_csm_next(d, ci, a, m);
+    if (!fl) fl = VKA_PFB_NO_REPORT;
     size_t on = 0; int sites = 0, kind = 0; char err[200] = "";
     uint32_t *o = vka_spv_pool_fb(ci->pCode, ci->codeSize / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, fl, DMSH_VK_SPEC_ALPHA_FUNC, &on, &sites, &kind, err, sizeof err);
     if (!o) {
@@ -479,6 +480,11 @@ static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dms
     if (w && e && VKA_ENV("DM_VK_CP77_GI_FIX", DM_GAME_CP77_GI_FIX)) {
         size_t on = 0; int nf = 0; uint32_t *o = vka_spv_cp77_gi_fix(e->key, w, *nb / 4, &on, &nf);
         if (o) { free(w); w = o; *nb = on * 4; VLOG("cp77 gi fix: shader %016llx variant %u: %d patch(es) applied", (unsigned long long)e->key, m->variant, nf); }
+    }
+    int strip_nc = VKA_ENV("DM_VK_STRIP_NOCONTRACT", DM_GAME_CP77_GI_FIX ? 2 : 0);
+    if (w && e && strip_nc && !(strip_nc == 2 && e->key == 0x7c323321e98cd2aeULL)) {
+        size_t on = 0; int nf = 0; uint32_t *o = vka_spv_strip_nocontract(w, *nb / 4, &on, &nf);
+        if (o) { free(w); w = o; *nb = on * 4; static _Atomic int nlog; if (atomic_fetch_add(&nlog, 1) < 8) VLOG("strip NoContraction: shader %016llx variant %u: %d removed", (unsigned long long)e->key, m->variant, nf); }
     }
     if (w && e && e->stage == DMSH_VK_STAGE_FS && fs_finite(e->key)) {
         size_t on = 0; int nf = 0; uint32_t *o = vka_spv_finite_out(w, *nb / 4, fs_clamp(e->key), &on, &nf);

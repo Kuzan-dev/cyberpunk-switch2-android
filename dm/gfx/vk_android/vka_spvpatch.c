@@ -1593,7 +1593,7 @@ uint32_t *vka_spv_pool_fb(const uint32_t *w0, size_t nw, uint32_t set, uint32_t 
     const uint32_t *w = isx ? isx : w0; size_t n = isx ? ns : nw;
     size_t n1 = 0; int nf = 0; uint32_t *ifx = vka_spv_int_fetch(w, n, set, tex_binding, &n1, &nf);
     const uint32_t *w2 = ifx ? ifx : w; size_t n2 = ifx ? n1 : n;
-    uint32_t *r = pool_fb_inner(w2, n2, set, tex_binding, fb_set, fb_binding, flags, alpha_spec, out_nw, sites, early, err, errn);
+    uint32_t *r = (flags & VKA_PFB_NO_REPORT) ? NULL : pool_fb_inner(w2, n2, set, tex_binding, fb_set, fb_binding, flags, alpha_spec, out_nw, sites, early, err, errn);
     if (r) { free(ifx); free(isx); return r; }
     if (!ifx && !isx) return NULL;
     if (errn) err[0] = 0;
@@ -1897,6 +1897,8 @@ uint32_t *vka_spv_cp77_gi_fix(uint64_t key, const uint32_t *w, size_t nw, size_t
     } else if (key == 0x7c323321e98cd2aeULL && nw == 39342 && bound == 19959) {
         // 7c32: smoothly blend real 9ee33 diffuse GI (8625/8627/8629) using GI-volume distance weight 9079 (avoids binary 9093 flashing squares on shadowed walls when moving);
         // soft-compress indirect specular (16240/16249/16252) with Reinhard c/(1 + c*0.8333) (max 1.2) so night puddles stay crisp, dawn/day puddles stay glossy, and chrome/puddles never blow out
+        const char *fe = getenv("DM_VK_CP77_FAST_7C32");
+        int fast_7c32 = !fe || atoi(fe) != 0;   // default ON (cuts 7c32 from ~12 ms to 1.6 ms; set DM_VK_CP77_FAST_7C32=0 to disable)
         uint32_t crh = nb++, c100 = nb++;
         if (!put_n(&o, w, 5)) goto fail_gi;
         for (size_t i = 5; i < nw;) {
@@ -1906,6 +1908,13 @@ uint32_t *vka_spv_cp77_gi_fix(uint64_t key, const uint32_t *w, size_t nw, size_t
                 if (!put_n(&o, in, len)) goto fail_gi;
                 uint32_t xk[] = {4u << 16 | oConst, 4, crh, 0x3f555555u}; if (!put_n(&o, xk, 4)) goto fail_gi;
                 uint32_t xm[] = {4u << 16 | oConst, 4, c100, 0x42c80000u}; if (!put_n(&o, xm, 4)) goto fail_gi;
+            } else if (fast_7c32 && oc == 168 && len == 4 && in[2] == 10829 && in[3] == 10822) {
+                // Force %10829 = OpLogicalAnd(%10822, !%10822) = false to skip the 1,540-line local probe loop %10831
+                uint32_t raw = nb++;
+                uint32_t x1[] = {in[0], in[1], raw, in[3]};
+                uint32_t x2[] = {5u << 16 | oLAnd, in[1], 10829, raw, 10822};
+                if (!put_n(&o, x1, 4) || !put_n(&o, x2, 5)) goto fail_gi;
+                (*nfix)++;
             } else if (oc == oFMul && len == 5 && (in[2] == 15566 || in[2] == 15569 || in[2] == 15572)) {
                 uint32_t gi = in[2] == 15566 ? 8625 : in[2] == 15569 ? 8627 : 8629;
                 uint32_t orig = nb++, neg = nb++, dif = nb++;
@@ -1928,7 +1937,7 @@ uint32_t *vka_spv_cp77_gi_fix(uint64_t key, const uint32_t *w, size_t nw, size_t
             }
             i += len;
         }
-        if (*nfix != 6) goto fail_gi;
+        if (*nfix != (fast_7c32 ? 7 : 6)) goto fail_gi;
     } else if (key == 0x53c8ba46ed9e6078ULL && nw == 8784 && bound == 3855) {
         // 53c8: skip broken Lod 1.0 3D froxel branch (3137 -> false) that blacked out distant stadium, and zero overbright 3D froxel in-scattering (3247/3249/3251 * 0.0) while keeping height/distance fog intact
         if (!put_n(&o, w, 5)) goto fail_gi;
@@ -1957,4 +1966,26 @@ uint32_t *vka_spv_cp77_gi_fix(uint64_t key, const uint32_t *w, size_t nw, size_t
     o.w[3] = nb; *out_nw = o.n; return o.w;
 fail_gi:
     free(o.w); *out_nw = 0; *nfix = 0; return NULL;
+}
+
+uint32_t *vka_spv_strip_nocontract(const uint32_t *w, size_t nw, size_t *out_nw, int *nfix) {
+    *out_nw = 0; *nfix = 0;
+    if (!w || nw < 5 || w[0] != 0x07230203u) return NULL;
+    int found = 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t oc = w[i] & 0xffff, len = w[i] >> 16; if (!len || i + len > nw) return NULL;
+        if (oc == 71 && len == 3 && w[i + 2] == 42) found++;
+        else if (oc == 54) break;   // OpFunction: annotations end before functions
+        i += len;
+    }
+    if (!found) return NULL;
+    vec_t o = {0};
+    if (!put_n(&o, w, 5)) { free(o.w); return NULL; }
+    for (size_t i = 5; i < nw;) {
+        uint32_t oc = w[i] & 0xffff, len = w[i] >> 16;
+        if (oc == 71 && len == 3 && w[i + 2] == 42) { (*nfix)++; i += len; continue; }
+        if (!put_n(&o, w + i, len)) { free(o.w); *nfix = 0; return NULL; }
+        i += len;
+    }
+    *out_nw = o.n; return o.w;
 }

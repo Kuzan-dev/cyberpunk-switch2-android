@@ -15,6 +15,8 @@ build	v393216	v393216	main=5a8454fd8aafc9c9b99500f1ac16040b	subsdk0=0024fe8a125e
 package	v393216
 shader_versions	v393216
 # ---- Graphics ----
+# Pocket Dock: handheld mode (711x400 -> GSR2 1080p) cuts GPU time ~7-10 ms vs docked while staying sharp with GSR2 (override with DM_OPMODE=1 for docked)
+op_mode	handheld
 # Android: the game's DLSS (NVN2) runs on vka's stand-in upscaler (vka_dlss.c)
 dlss_standin	1
 # Pocket Dock: FP32 adds / muls are translated NoContraction (the guest GPU never fused them): fused on Turnip, the deferred lighting's ambient term burnt the frame white (2026-11-19)
