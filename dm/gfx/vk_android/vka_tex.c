@@ -2465,13 +2465,17 @@ static struct { uint64_t fence; uint32_t n; int busy; } g_pfb_r[PFB_RING];   // 
 static _Atomic int g_pfb_any;   // the submission being recorded has a draw or dispatch that reads the pool
 static uint8_t *g_pfb_st;   // (under g_tmu) per texture ID: PFB_WANT, PFB_NULL (its slot was last written with the null view)
 static uint64_t g_pfb_nrb, g_pfb_skip, g_pfb_hits, g_pfb_wants, g_pfb_made, g_pfb_made_b, g_pfb_again, g_pfb_logged;   // (under g_tmu)
+#ifndef DM_GAME_CP77_GI_FIX
+#define DM_GAME_CP77_GI_FIX 0
+#endif
+#define VKA_PFB_DEF (DM_GAME_CP77_GI_FIX ? 2 : 1)
 static int pfb_avail(void) {
     int v = atomic_load(&g_pfb);
     if (v >= 0) return v;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mu);
     if ((v = atomic_load(&g_pfb)) >= 0) { pthread_mutex_unlock(&mu); return v; }
-    v = VKA_ENV("DM_VK_POOL_FB", 1) != 0 && V.dev && V.uab;
+    v = VKA_ENV("DM_VK_POOL_FB", VKA_PFB_DEF) != 0 && V.dev && V.uab;
     if (v && !V.fstores) { VRED("texture pool reads: the device has no fragmentStoresAndAtomics: pool reads are not reported (a texture read only through the pool is not made)"); v = 0; }
     if (v) {
         VkPhysicalDeviceVulkan12Properties p12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
@@ -2512,11 +2516,17 @@ static int pfb_avail(void) {
 }
 unsigned vka_tex_pfb_flags(void) {
     if (!pfb_avail()) return 0;
-    return (V.vstores ? VKA_PFB_VTX_STORES : 0u) | (VKA_ENV("DM_VK_POOL_FB_EARLY", 1) ? VKA_PFB_EARLY : 0u);
+    return (V.vstores ? VKA_PFB_VTX_STORES : 0u) | (VKA_ENV("DM_VK_POOL_FB_EARLY", 1) ? VKA_PFB_EARLY : 0u) | (VKA_ENV("DM_VK_POOL_FB", VKA_PFB_DEF) == 2 ? VKA_PFB_NO_TEX : 0u);
 }
 void vka_tex_pfb_draw(void) { if (atomic_load_explicit(&g_pfb, memory_order_relaxed) > 0) atomic_store_explicit(&g_pfb_any, 1, memory_order_relaxed); }
 void vka_tex_pfb_commit(VkCommandBuffer cb, uint64_t fence) {
-    if (!cb || atomic_load(&g_pfb) <= 0 || !atomic_exchange(&g_pfb_any, 0)) return;
+    if (!cb || atomic_load(&g_pfb) <= 0) return;
+    int notex = VKA_ENV("DM_VK_POOL_FB", VKA_PFB_DEF) == 2;
+    if (notex) {
+        static uint32_t notex_sub;
+        if (++notex_sub > 64 && (notex_sub & 15u)) return;   // batch image-table-only readbacks 1-in-16 after startup (eliminates ~75 full GPU stalls/frame)
+    }
+    if (!atomic_exchange(&g_pfb_any, 0)) return;
     pthread_mutex_lock(&g_tmu);
     uint32_t n = (uint32_t)(((uint64_t)g_ntreg + 31) / 32 * 4), k = PFB_RING; if (n > PFB_BYTES) n = PFB_BYTES;
     for (uint32_t i = 0; i < PFB_RING && k == PFB_RING; i++) if (!g_pfb_r[i].busy) k = i;
@@ -2526,12 +2536,19 @@ void vka_tex_pfb_commit(VkCommandBuffer cb, uint64_t fence) {
     VkMemoryBarrier b0 = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
     vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b0, 0, NULL, 0, NULL);
     uint32_t ni = n < PFB_IBYTES ? n : PFB_IBYTES;
-    VkBufferCopy c[2] = {{g_pfb_map.off, g_pfb_ring.off + (VkDeviceSize)k * PFB_ALL, n}, {g_pfb_map.off + PFB_BYTES, g_pfb_ring.off + (VkDeviceSize)k * PFB_ALL + PFB_BYTES, ni}}; vk.vkCmdCopyBuffer(cb, g_pfb_map.buf, g_pfb_ring.buf, 2, c);
+    if (notex) {
+        VkBufferCopy ci = {g_pfb_map.off + PFB_BYTES, g_pfb_ring.off + (VkDeviceSize)k * PFB_ALL + PFB_BYTES, ni};
+        vk.vkCmdCopyBuffer(cb, g_pfb_map.buf, g_pfb_ring.buf, 1, &ci);
+    } else {
+        VkBufferCopy c[2] = {{g_pfb_map.off, g_pfb_ring.off + (VkDeviceSize)k * PFB_ALL, n}, {g_pfb_map.off + PFB_BYTES, g_pfb_ring.off + (VkDeviceSize)k * PFB_ALL + PFB_BYTES, ni}};
+        vk.vkCmdCopyBuffer(cb, g_pfb_map.buf, g_pfb_ring.buf, 2, c);
+    }
     // The fill writes what the copy reads (a write-after-read hazard): without this barrier Vulkan lets the two transfers run in any order (a spec fix; Qualcomm's driver
     // reading no IDs has another cause, docs/reference/rendering.md "Texture pool reads report nothing on Qualcomm's driver")
     VkMemoryBarrier bm = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
     vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &bm, 0, NULL, 0, NULL);
-    vk.vkCmdFillBuffer(cb, g_pfb_map.buf, g_pfb_map.off, PFB_ALL, 0);
+    if (notex) vk.vkCmdFillBuffer(cb, g_pfb_map.buf, g_pfb_map.off + PFB_BYTES, PFB_IBYTES, 0);
+    else vk.vkCmdFillBuffer(cb, g_pfb_map.buf, g_pfb_map.off, PFB_ALL, 0);
     VkMemoryBarrier b1 = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT};
     vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &b1, 0, NULL, 0, NULL);
 }
@@ -2576,15 +2593,18 @@ static void pfb_consume_locked(void) {
             pthread_mutex_unlock(&g_tmu); vka_wait_done(oldest, vka_hang_ns()); pthread_mutex_lock(&g_tmu); }
     }
     uint64_t done = vka_done(), frame = vka_frame(), fence = vka_fence_last();
+    int notex = VKA_ENV("DM_VK_POOL_FB", VKA_PFB_DEF) == 2;
     static uint8_t pfb_tmp[PFB_ALL];
     for (int k = 0; k < PFB_RING; k++) {
         if (!g_pfb_r[k].busy || g_pfb_r[k].fence > done) continue;
         uint32_t nb = g_pfb_r[k].n;
         uint32_t ni = nb < PFB_IBYTES ? nb : PFB_IBYTES;
-        memcpy(pfb_tmp, g_pfb_ring.ptr + (size_t)k * PFB_ALL, nb);
-        const uint32_t *wd = (const uint32_t *)pfb_tmp;
-        for (uint32_t i = 0, nw = nb / 4; i < nw; i++)
-            for (uint32_t x = wd[i]; x; x &= x - 1) pfb_hit((int)(i * 32 + (uint32_t)__builtin_ctz(x)), frame, fence);
+        if (!notex) {
+            memcpy(pfb_tmp, g_pfb_ring.ptr + (size_t)k * PFB_ALL, nb);
+            const uint32_t *wd = (const uint32_t *)pfb_tmp;
+            for (uint32_t i = 0, nw = nb / 4; i < nw; i++)
+                for (uint32_t x = wd[i]; x; x &= x - 1) pfb_hit((int)(i * 32 + (uint32_t)__builtin_ctz(x)), frame, fence);
+        }
         memcpy(pfb_tmp, g_pfb_ring.ptr + (size_t)k * PFB_ALL + PFB_BYTES, ni);   // the image table's IDs (Pocket Dock)
         const uint32_t *wi = (const uint32_t *)pfb_tmp;
         for (uint32_t i = 0, nw = ni / 4; i < nw; i++)
@@ -2869,7 +2889,11 @@ static VkSampler sampler_of(const samp_par *p) {
     if (g_nsamp >= (int)g_nsamp_slots) { VRED_ONCE("more than %u distinct samplers", g_nsamp_slots); return VK_NULL_HANDLE; }
     int mip = p->minf >= NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST;
     float aniso = p->aniso > 1 ? (p->aniso < V.props.limits.maxSamplerAnisotropy ? p->aniso : V.props.limits.maxSamplerAnisotropy) : 1;
-    float bias = p->lod_bias, bl = V.props.limits.maxSamplerLodBias; if (bias > bl) bias = bl; if (bias < -bl) bias = -bl;
+    float max_aniso = (float)VKA_ENVF("DM_VK_MAX_ANISO", DM_GAME_CP77_GI_FIX ? 2 : 0);
+    if (max_aniso >= 1.0f && aniso > max_aniso) aniso = max_aniso;
+    float bias = p->lod_bias + (float)VKA_ENVF("DM_VK_LOD_BIAS_ADD", 0), bl = V.props.limits.maxSamplerLodBias;
+    if (VKA_ENV("DM_VK_LOD_BIAS_CLAMP0", DM_GAME_CP77_GI_FIX ? 1 : 0) && bias < 0.0f) bias = 0.0f;
+    if (bias > bl) bias = bl; if (bias < -bl) bias = -bl;
     int white = p->border[0] > 0.5f && p->border[3] > 0.5f, opaque = p->border[3] > 0.5f;
     VkSamplerCreateInfo ci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
         .magFilter = p->magf == NVN_MAG_FILTER_LINEAR ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
@@ -3032,7 +3056,7 @@ static void write_tex_as(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, Vk
     // A slot the GPU read through the pool while it held the null view (PFB_WANT, "Texture pool reads") is made here as a first use: the image the read asked for
     // Pocket Dock: an image registration (RegisterImage: few, render and compute targets) is made here too: a shader reads or writes it through the storage-image table by its
     // ID (vk_android_build.py img_pool, Cyberpunk 2077's frame written through image handles read from memory), which no draw binding names (DM_VK_IMG_EAGER=0: as before)
-    int want = g_pfb_st && (g_pfb_st[id] & PFB_WANT), eager = want || VKA_ENV("DM_VK_EAGER_TEX", 0) || (e->img && VKA_ENV("DM_VK_IMG_EAGER", 1));
+    int want = g_pfb_st && (g_pfb_st[id] & PFB_WANT), eager = want || VKA_ENV("DM_VK_EAGER_TEX", DM_GAME_CP77_GI_FIX ? 1 : 0) || (e->img && VKA_ENV("DM_VK_IMG_EAGER", 1));
     if (want) g_pfb_st[id] &= (uint8_t)~PFB_WANT;
     vka_img *im = NULL;
     if (eager) {
@@ -3506,8 +3530,9 @@ void vka_tex_prepare(VkCommandBuffer cb) {
         // all of them again (DM_VK_GW_SORT_KEEP, live, default 1; 0: filtered and sorted at each, as before). Which of them take part (from_mem, gpu_owned, vpool, a dead
         // pool can change) is checked at each use, and the scan's reach (maxsz) is the largest of those that take part, as before; images at one address keep an order qsort
         // does not promise either way
-        static vka_img **by; static uint64_t *by_maxend; static int bycap, nall; static uint64_t by_gen = ~0ull; int nby = 0; uint64_t maxsz = 0, done = vka_done(); int k = 0, any = 0;
+        static vka_img **by, **by_raw; static uint64_t *by_maxend, *by_raw_maxend; static int bycap, nall, nraw; static uint64_t by_gen = ~0ull; int nby = 0; uint64_t maxsz = 0, done = vka_done(); int k = 0, any = 0;
         int keep = VKA_ENV("DM_VK_GW_SORT_KEEP", 1) != 0;
+        int skip_bc = VKA_ENV("DM_VK_GW_SKIP_BC", 1) != 0;
         // Pocket Dock: a small GPU-written image (DM_VK_GW_SMALL_OWNED bytes, default 4096) still takes a done store into its storage: Cyberpunk 2077's luminance
         // histogram (256x1 R32UI) is summed by global atomics into its storage after the GPU wrote the image, and was never read again: the exposure stayed stuck
         int small_owned = VKA_ENV("DM_VK_GW_SMALL_OWNED", 4096);
@@ -3516,21 +3541,26 @@ void vka_tex_prepare(VkCommandBuffer cb) {
         #define GW_TAKES(im) (((im)->from_mem || GW_SMALL(im)) && GW_OWNED_OK(im) && (im)->mem && !(im)->vpool && !img_pool_dead(im))
         for (int i = 0; i < g_ngw && !any; i++) any = g_gw[i].fence && g_gw[i].fence <= done;
         if (any) {
-            if (bycap < g_nlive) { bycap = g_nlive + 256; by = realloc(by, (size_t)bycap * sizeof *by); by_maxend = realloc(by_maxend, (size_t)bycap * sizeof *by_maxend); by_gen = ~0ull; }
+            if (bycap < g_nlive) { bycap = g_nlive + 256; by = realloc(by, (size_t)bycap * sizeof *by); by_maxend = realloc(by_maxend, (size_t)bycap * sizeof *by_maxend); by_raw = realloc(by_raw, (size_t)bycap * sizeof *by_raw); by_raw_maxend = realloc(by_raw_maxend, (size_t)bycap * sizeof *by_raw_maxend); by_gen = ~0ull; }
             if (keep) {
                 if (by_gen != g_live_gen) {
-                    nall = 0;
+                    nall = 0; nraw = 0;
                     for (int j = 0; j < g_nlive; j++) {
                         vka_img *im = g_live[j];
                         if (im->mem && !im->vpool && GW_OWNED_OK(im)) by[nall++] = im;
                     }
                     qsort(by, (size_t)nall, sizeof *by, img_by_mem);
-                    uint64_t mx = 0;
-                    for (int j = 0; j < nall; j++) { uint64_t end = (uint64_t)(uintptr_t)by[j]->mem + by[j]->L.size; if (end > mx) mx = end; by_maxend[j] = mx; }
+                    uint64_t mx = 0, mxr = 0;
+                    for (int j = 0; j < nall; j++) {
+                        uint64_t end = (uint64_t)(uintptr_t)by[j]->mem + by[j]->L.size;
+                        if (end > mx) mx = end;
+                        by_maxend[j] = mx;
+                        if (by[j]->f.bw <= 1) { by_raw[nraw] = by[j]; if (end > mxr) mxr = end; by_raw_maxend[nraw] = mxr; nraw++; }
+                    }
                     by_gen = g_live_gen;
                 }
                 nby = nall;
-                if (pprof) pp_nby_last = (uint64_t)nby;
+                if (pprof) pp_nby_last = (uint64_t)nraw;
             } else {
                 by_gen = ~0ull;
                 for (int j = 0; j < g_nlive; j++) { vka_img *im = g_live[j]; if (GW_TAKES(im)) { by[nby++] = im; if (im->L.size > maxsz) maxsz = im->L.size; } }
@@ -3540,11 +3570,16 @@ void vka_tex_prepare(VkCommandBuffer cb) {
         for (int i = 0; i < g_ngw; i++) {
             gw_t *w = &g_gw[i];
             if (!w->fence || w->fence > done) { g_gw[k++] = *w; continue; }
-            int lo = 0, hi = nby;   // the first image starting at or after the write's end
-            while (lo < hi) { int m = (lo + hi) / 2; if ((uint64_t)(uintptr_t)by[m]->mem < w->hi) lo = m + 1; else hi = m; }
-            for (int j = lo - 1; j >= 0 && (keep ? by_maxend[j] > w->lo : (uint64_t)(uintptr_t)by[j]->mem + maxsz > w->lo); j--) {
-                vka_img *im = by[j]; uint64_t a = (uint64_t)(uintptr_t)im->mem;
+            int use_raw = keep && skip_bc && w->kind == GW_OPAQUE;
+            vka_img **arr = use_raw ? by_raw : by;
+            uint64_t *mxe = use_raw ? by_raw_maxend : by_maxend;
+            int n_arr = use_raw ? nraw : nby;
+            int lo = 0, hi = n_arr;   // the first image starting at or after the write's end
+            while (lo < hi) { int m = (lo + hi) / 2; if ((uint64_t)(uintptr_t)arr[m]->mem < w->hi) lo = m + 1; else hi = m; }
+            for (int j = lo - 1; j >= 0 && (keep ? mxe[j] > w->lo : (uint64_t)(uintptr_t)arr[j]->mem + maxsz > w->lo); j--) {
+                vka_img *im = arr[j]; uint64_t a = (uint64_t)(uintptr_t)im->mem;
                 if (w->lo >= a + im->L.size || im->gw_seen >= w->seq || !GW_OWNED_OK(im)) continue;
+                if (skip_bc && w->kind == GW_OPAQUE && im->f.bw > 1) continue;
                 if (keep && !GW_TAKES(im)) continue;
                 tex_t t = {0}; t.serial = im->serial; t.d = im->d; t.L = im->L; t.mem = (uint8_t *)im->mem;
                 if (im->track) upload_tracked(im, &t, cb); else upload_fill(im, &t, cb);
@@ -3576,6 +3611,7 @@ void vka_tex_prepare(VkCommandBuffer cb) {
             vka_img *im = g_live[i];
             if (!wbf_visit(full_scan, im->wbf_waiting)) continue;
             im->wbf_waiting = 0;   // (set again below while it still waits)
+            if (!im->track && !im->vtrack && !im->vbind && !im->is_video && (!im->mem || im->vep == ve)) continue;
             if (img_pool_dead(im)) continue;
             if (!im->is_video && im->mem && im->vep != ve) {
                 uint32_t vs = 0; im->vep = ve;

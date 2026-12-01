@@ -828,18 +828,69 @@ void vka_mem_describe(uint64_t addr, char *out, size_t n) {
         o += (size_t)snprintf(out + o, n - o, "%s[%#lx-%#lx refs %d mem %#llx] ", k == i ? "*" : "", (unsigned long)g_sg[k].lo, (unsigned long)g_sg[k].hi, g_sg[k].refs, (unsigned long long)(uintptr_t)g_sg[k].mem);
     pthread_rwlock_unlock(&g_rw);
 }
+typedef struct { uint64_t lo, hi; VkBuffer buf; VkDeviceSize off; uint8_t capped; } sc_ent;
+typedef struct { uint64_t gen; sc_ent mru[2]; sc_ent e[512]; } scache;
+static scache g_rsc;
+static _Thread_local scache *t_sc;
 uint64_t vka_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
-    seg_t tmp; const seg_t *g = lookup((uintptr_t)addr, &tmp); uint64_t n = 0;
-    uint64_t ph, cont = 0;   // (Pocket Dock: a sparse virtual pool's address, as in vka_addr: only as far as its physical pages go on consecutively, nvn_sparse_contig)
-    if (!g) {
-        if (VKA_ENV("DM_VK_SPARSE_CONTIG", 1)) cont = nvn_sparse_contig(addr, !len ? 1 : len > (64u << 20) ? 64u << 20 : len, &ph);   // (the page walk bounded)
-        else if (nvn_sparse_resolve(addr, 1, &ph)) cont = UINT64_MAX;   // (as before: the physical memory after the first page)
-        if (cont) {
-            uint64_t need = cont < len ? cont : len; if (need > (32u << 20)) need = 32u << 20; if (!need) need = 1;
-            mtl_pool_need((const void *)(uintptr_t)ph, need, "a sparse virtual pool's physical pages"); g = lookup((uintptr_t)ph, &tmp); if (g) addr = ph;
+    scache *sc;
+    if (__builtin_thread_pointer() == atomic_load_explicit(&g_rlc_tp, memory_order_relaxed)) sc = &g_rsc;
+    else { sc = t_sc; if (!sc) sc = t_sc = calloc(1, sizeof *sc); }
+    uint64_t mgen = vka_mem_gen();
+    if (sc && sc->gen == mgen) {
+        for (int m = 0; m < 2; m++) {
+            sc_ent *e = &sc->mru[m];
+            if (addr >= e->lo && addr < e->hi && (!e->capped || len <= e->hi - addr)) {
+                uint64_t n = e->hi - addr; if (n > len) n = len;
+                *buf = e->buf; *off = e->off + (addr - e->lo);
+                return n;
+            }
+        }
+        sc_ent *e = &sc->e[(addr >> 16) & 511];
+        if (addr >= e->lo && addr < e->hi && (!e->capped || len <= e->hi - addr)) {
+            uint64_t n = e->hi - addr; if (n > len) n = len;
+            *buf = e->buf; *off = e->off + (addr - e->lo);
+            sc->mru[1] = sc->mru[0]; sc->mru[0] = *e;
+            return n;
         }
     }
-    if (g) { n = g->hi - addr; if (n > len) n = len; if (cont && n > cont) n = cont; *buf = g->buf; *off = addr - g->lo; }
+    seg_t tmp; const seg_t *g = lookup((uintptr_t)addr, &tmp); uint64_t n = 0;
+    uint64_t ph, cont = 0;
+    uint64_t orig_addr = addr;
+    uint64_t pg_addr = orig_addr & ~0xFFFull;
+    uint64_t pg_off = orig_addr - pg_addr;
+    uint64_t walk_max = len + pg_off;
+    if (walk_max < (4u << 20)) walk_max = 4u << 20;
+    if (walk_max > (64u << 20)) walk_max = 64u << 20;
+    if (!g) {
+        if (VKA_ENV("DM_VK_SPARSE_CONTIG", 1)) cont = nvn_sparse_contig(pg_addr, walk_max, &ph);   // (the page walk bounded, page-aligned for caching)
+        else if (nvn_sparse_resolve(pg_addr, 1, &ph)) cont = UINT64_MAX;   // (as before: the physical memory after the first page)
+        if (cont > pg_off) {
+            uint64_t need = cont < len + pg_off ? cont : len + pg_off; if (need > (32u << 20)) need = 32u << 20; if (!need) need = 1;
+            mtl_pool_need((const void *)(uintptr_t)ph, need, "a sparse virtual pool's physical pages"); g = lookup((uintptr_t)ph, &tmp); if (g) addr = ph;
+        } else cont = 0;
+    }
+    if (g) {
+        if (cont) {
+            uint64_t avail = g->hi - addr;
+            if (avail > cont) avail = cont;
+            if (avail > pg_off) {
+                n = avail - pg_off;
+                if (n > len) n = len;
+                *buf = g->buf; *off = (addr - g->lo) + pg_off;
+                if (sc) {
+                    uint64_t mgen2 = vka_mem_gen();
+                    if (sc->gen != mgen2) { memset(sc->mru, 0, sizeof sc->mru); memset(sc->e, 0, sizeof sc->e); sc->gen = mgen2; }
+                    sc_ent ent = {pg_addr, pg_addr + avail, g->buf, addr - g->lo, (uint8_t)(cont == walk_max)};
+                    sc->e[(pg_addr >> 16) & 511] = ent;
+                    sc->mru[1] = sc->mru[0]; sc->mru[0] = ent;
+                }
+            }
+        } else {
+            n = g->hi - addr; if (n > len) n = len;
+            *buf = g->buf; *off = addr - g->lo;
+        }
+    }
     return n;
 }
 

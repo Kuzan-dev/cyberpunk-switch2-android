@@ -1570,7 +1570,7 @@ static uint32_t *pool_fb_inner(const uint32_t *w0, size_t nw, uint32_t set, uint
     uint32_t *rb = img_rebind(w0, nw, set); const uint32_t *w = rb ? rb : w0;
     uint32_t iset = rb ? vka_spv_img_set : set, ibind = rb ? vka_spv_img_binding : 2;
     size_t n1 = 0; int s1 = 0, e1 = 0;
-    uint32_t *a = pool_fb_one(w, nw, set, tex_binding, fb_set, fb_binding, flags, alpha_spec, &n1, &s1, &e1, err, errn);
+    uint32_t *a = (flags & VKA_PFB_NO_TEX) ? NULL : pool_fb_one(w, nw, set, tex_binding, fb_set, fb_binding, flags, alpha_spec, &n1, &s1, &e1, err, errn);
     if (!a && errn && err[0]) {   // (the first pass refused: as before, but a moved image table still needs the moved module)
         if (sites) *sites = 0; if (early) *early = 0;
         if (rb) { *out_nw = nw; err[0] = 0; return rb; }
