@@ -3087,7 +3087,7 @@ NVN_NOPROTO(nvnDlssNetworkBuilderGetOptimalSettings, NVNboolean, const dlss_buil
 #ifndef DM_GAME_CP77_GI_FIX
 #define DM_GAME_CP77_GI_FIX 0
 #endif
-    int pct = se ? atoi(se) : (DM_GAME_CP77_GI_FIX ? 42 : 0);
+    int pct = se ? atoi(se) : 0;
     if (pct >= 25 && pct <= 100 && b->w > 0 && b->h > 0) {
         w = ((b->w * pct / 100) + 15) & ~15;
         h = ((b->h * pct / 100) + 15) & ~15;

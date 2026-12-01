@@ -2889,10 +2889,10 @@ static VkSampler sampler_of(const samp_par *p) {
     if (g_nsamp >= (int)g_nsamp_slots) { VRED_ONCE("more than %u distinct samplers", g_nsamp_slots); return VK_NULL_HANDLE; }
     int mip = p->minf >= NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST;
     float aniso = p->aniso > 1 ? (p->aniso < V.props.limits.maxSamplerAnisotropy ? p->aniso : V.props.limits.maxSamplerAnisotropy) : 1;
-    float max_aniso = (float)VKA_ENVF("DM_VK_MAX_ANISO", DM_GAME_CP77_GI_FIX ? 2 : 0);
+    float max_aniso = (float)VKA_ENVF("DM_VK_MAX_ANISO", DM_GAME_CP77_GI_FIX ? 4 : 0);
     if (max_aniso >= 1.0f && aniso > max_aniso) aniso = max_aniso;
     float bias = p->lod_bias + (float)VKA_ENVF("DM_VK_LOD_BIAS_ADD", 0), bl = V.props.limits.maxSamplerLodBias;
-    if (VKA_ENV("DM_VK_LOD_BIAS_CLAMP0", DM_GAME_CP77_GI_FIX ? 1 : 0) && bias < 0.0f) bias = 0.0f;
+    if (VKA_ENV("DM_VK_LOD_BIAS_CLAMP0", 0) && bias < 0.0f) bias = 0.0f;
     if (bias > bl) bias = bl; if (bias < -bl) bias = -bl;
     int white = p->border[0] > 0.5f && p->border[3] > 0.5f, opaque = p->border[3] > 0.5f;
     VkSamplerCreateInfo ci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
