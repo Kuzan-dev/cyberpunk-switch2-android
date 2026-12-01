@@ -481,7 +481,7 @@ static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dms
         size_t on = 0; int nf = 0; uint32_t *o = vka_spv_cp77_gi_fix(e->key, w, *nb / 4, &on, &nf);
         if (o) { free(w); w = o; *nb = on * 4; VLOG("cp77 gi fix: shader %016llx variant %u: %d patch(es) applied", (unsigned long long)e->key, m->variant, nf); }
     }
-    int strip_nc = VKA_ENV("DM_VK_STRIP_NOCONTRACT", DM_GAME_CP77_GI_FIX ? 2 : 0);
+    int strip_nc = VKA_ENV("DM_VK_STRIP_NOCONTRACT", 0);
     if (w && e && strip_nc && !(strip_nc == 2 && e->key == 0x7c323321e98cd2aeULL)) {
         size_t on = 0; int nf = 0; uint32_t *o = vka_spv_strip_nocontract(w, *nb / 4, &on, &nf);
         if (o) { free(w); w = o; *nb = on * 4; static _Atomic int nlog; if (atomic_fetch_add(&nlog, 1) < 8) VLOG("strip NoContraction: shader %016llx variant %u: %d removed", (unsigned long long)e->key, m->variant, nf); }
