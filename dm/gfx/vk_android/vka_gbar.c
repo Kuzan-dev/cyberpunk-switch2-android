@@ -14,6 +14,7 @@
 
 static _Atomic(VkCommandBuffer) g_tcb;   // the replay's command buffer being recorded (vka_gbar_cb); the state below is the replay thread's
 static vkgb G; static vkgb_stats GS, GS0;
+static int g_clean_full; static uint64_t g_bar_dedup;
 
 #define GB_FNS(X) X(vkCmdPipelineBarrier) X(vkCmdCopyBuffer) X(vkCmdUpdateBuffer) X(vkCmdFillBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) \
     X(vkCmdCopyImage) X(vkCmdBlitImage) X(vkCmdResolveImage) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdBeginRendering) X(vkCmdBeginRenderPass) \
@@ -33,6 +34,7 @@ static void rec(VkCommandBuffer cb, int b, int ind) {
 }
 static inline void pre(VkCommandBuffer cb, int kind) {
     if (!cb || cb != atomic_load_explicit(&g_tcb, memory_order_relaxed)) return;
+    if (kind != VKGB_C_FULL) g_clean_full = 0;
     int ind, b = vkgb_cmd(&G, kind, &ind, &GS);
     if (b) rec(cb, b, ind);
 }
@@ -59,7 +61,13 @@ static void VKAPI_CALL g_vkCmdPipelineBarrier(VkCommandBuffer cb, VkPipelineStag
     int full = 0;
     if (s == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT && d == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)
         for (uint32_t k = 0; k < nm && !full; k++) full = (m[k].srcAccessMask & VK_ACCESS_MEMORY_WRITE_BIT) && (m[k].dstAccessMask & (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)) == (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    int is_tcb = cb && cb == atomic_load_explicit(&g_tcb, memory_order_relaxed);
+    if (is_tcb && full && !nb && !ni && g_clean_full && !vka_gp_active && VKA_ENV("DM_VK_BAR_DEDUP", 1)) {
+        g_bar_dedup++;
+        return;
+    }
     pre(cb, full ? VKGB_C_FULL : VKGB_C_WORK);
+    if (is_tcb) g_clean_full = (full && !nb && !ni);
     N.vkCmdPipelineBarrier(cb, s, d, f, nm, m, nb, b, ni, i);
 }
 #define GB_HOOK(f) N.f = vk.f; if (N.f) vk.f = g_##f;
@@ -68,7 +76,7 @@ void vka_gbar_install(void) {   // vka_dev.c, after vka_enc_install
     GB_FNS(GB_HOOK)
 }
 // The replay's command buffer: a submission's first, or the next part's (vka_exec.c). What came before it is not known until its first full barrier
-void vka_gbar_cb(VkCommandBuffer cb) { vkgb_reset(&G); atomic_store_explicit(&g_tcb, cb, memory_order_relaxed); }
+void vka_gbar_cb(VkCommandBuffer cb) { vkgb_reset(&G); g_clean_full = 0; atomic_store_explicit(&g_tcb, cb, memory_order_relaxed); }
 // Before the command buffer ends (a part of the submission goes to the queue): what is pending or owed, recorded (a barrier in one part covers the parts after it)
 void vka_gbar_settle(VkCommandBuffer cb) { pre(cb, VKGB_C_WORK); }
 // A game barrier outside a draw pass (vka_exec.c OP_BARRIER): 1 = taken, 0 = the caller records the full barrier

@@ -1370,7 +1370,10 @@ static void copy_t2t(const p_copy_t2t *c) {
 // moves the stored values as they are, is used only where both textures agree
 static void dlss_eval(const p_dlss *o) {
     static uint64_t n;
-    int mode = VKA_ENV("DM_VK_DLSS", 3);
+#ifndef DM_GAME_CP77_GI_FIX
+#define DM_GAME_CP77_GI_FIX 0
+#endif
+    int mode = VKA_ENV("DM_VK_DLSS", DM_GAME_CP77_GI_FIX ? 4 : 3);
     if (mode <= 0) return;
     const tex_t *ct = o->tex[DLSS_COLOR], *ot = o->tex[DLSS_OUTPUT];
     if (!ct || !ot) { VRED_ONCE("DLSS evaluation without an input colour or an output texture: skipped"); return; }
