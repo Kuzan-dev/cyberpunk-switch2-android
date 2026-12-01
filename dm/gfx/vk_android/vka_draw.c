@@ -157,11 +157,20 @@ static VkDescriptorPool g_dp[NSLOT][MAXPOOLS]; static int g_ndp[NSLOT], g_cur_dp
 void vka_dyn_invalidate(void);
 static void drv_memo_reset(void);
 static void rp_miss_reset(void);   // g_miss_n, below: a submission's draws start the render-area miss count again
+static int g_buf_diag;
+static struct { uint64_t a, n; } g_gwo_mru[4];
+static int g_gwo_n;
+static void buf_diag_refresh(void) {
+    g_gwo_n = 0;
+    const char *s1 = getenv("DM_VK_SB_PEEK"), *s2 = getenv("DM_VK_UB_PEEK"), *s3 = getenv("DM_VK_ADDR_FIND");
+    g_buf_diag = (s1 && *s1) || (s2 && *s2) || (s3 && *s3) || VKA_ENV("DM_VK_SB_WATCH", 0) || VKA_ENV("DM_VK_PEEK_FIND", 0) || VKA_ENV("DM_VK_PEEK_WORD_ON", 0);
+}
 void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot) {
     g_cb = cb; g_slot = slot % NSLOT; vka_dyn_invalidate();
     rp_miss_reset();
     { void vka_mem_rec_thread(void); vka_mem_rec_thread(); }   // the address lookups' cache outside TLS for the recording thread (vka_mem.c)
     drv_memo_reset();   // the last submission's scratch spans go with its fence
+    buf_diag_refresh();
     g_prof_all = VKA_ENV("DM_VK_PROF", 0) != 0; g_prof = g_prof_all; g_prof_every = VKA_ENV("DM_VK_PACE_LOG", 5000) > 0 ? VKA_ENV("DM_VK_PACE_PROF", 16) : 0; g_dyn_filter = VKA_ENV("DM_VK_DYN_FILTER", 1); g_pass_keep = VKA_ENV("DM_VK_PASS_KEEP", 1); g_vb_filter = VKA_ENV("DM_VK_VB_FILTER", 1); g_inst_on = VKA_ENV("DM_VK_INSTANCE", 0) && inst_device_ok();   // live: from this submission
     g_vin_skip = VKA_ENV("DM_VK_VIN_SKIP", 1);
     g_vattr_clear = VKA_ENV("DM_VK_VATTR_CLEAR", 1);
@@ -1423,34 +1432,45 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
             switch (r[i].what) {
             case VKA_R_BUF: ok = storage ? ssbo_desc(r[i].addr, r[i].size, bi) : ubo_desc(r[i].addr, r[i].size, bi);
                 if (!ok && storage && (r[i].flags & DMSH_VK_BF_BACK256) && !(r[i].flags & DMSH_VK_BF_RW)) ok = back256_copy(r[i].addr, bi);
-                if (ok && storage && (r[i].flags & DMSH_VK_BF_RW)) vka_tex_gw_opaque(r[i].addr, bi->range);   // the shader may store into it
-                if (ok && storage) sb_peek_note(sh->key, st, &r[i]);
-                if (ok && !storage) ub_peek_note(sh->key, st, &r[i]);
-                if (ok) sb_watch_use(sh->key, st, &r[i], storage, bi);
-                {   // (Pocket Dock diagnostic DM_VK_PEEK_FIND=<texture ID>, live: which shader's uniform / storage buffer holds that ID as a handle's low 20 bits, at which offset)
-                    int fid = VKA_ENV("DM_VK_PEEK_FIND", 0); static _Atomic int nfl;
-                    {   // (Pocket Dock diagnostic DM_VK_PEEK_WORD=<hex word>, live: the same search for a whole 32-bit word, e.g. a pointer's low half)
-                        char pw[24]; static _Atomic int nwl;
-                        if (ok && VKA_ENV("DM_VK_PEEK_WORD_ON", 0) && vka_env_str("DM_VK_PEEK_WORD", pw, sizeof pw) && pw[0] && atomic_load(&nwl) < VKA_ENV("DM_VK_PEEK_FIND_LINES", 300)) {
-                            uint32_t want = (uint32_t)strtoul(pw, NULL, 16), wb[1024]; uint64_t n = bi->range && bi->range < sizeof wb ? bi->range : sizeof wb;
-                            if (want && cpu_read(r[i].addr, wb, (size_t)(n & ~3ull))) for (uint64_t q = 0; q < n / 4; q++) if (wb[q] == want) {
-                                if (atomic_fetch_add(&nwl, 1) < VKA_ENV("DM_VK_PEEK_FIND_LINES", 300))
-                                    VLOG("peek word %08x: frame %llu shader %016llx stage %d binding %u %s flags %#x addr %#llx byte %llu (next word %08x)", want, (unsigned long long)vka_frame(), (unsigned long long)sh->key, st,
-                                         r[i].binding, storage ? "storage" : "uniform", r[i].flags, (unsigned long long)r[i].addr, (unsigned long long)(q * 4), q + 1 < n / 4 ? wb[q + 1] : 0);
+                if (ok && storage && (r[i].flags & DMSH_VK_BF_RW)) {
+                    int seen = 0;
+                    for (int g = 0; g < g_gwo_n; g++) if (g_gwo_mru[g].a == r[i].addr && g_gwo_mru[g].n == bi->range) { seen = 1; break; }
+                    if (!seen) {
+                        vka_tex_gw_opaque(r[i].addr, bi->range);   // the shader may store into it
+                        int pos = g_gwo_n < 4 ? g_gwo_n++ : 3;
+                        for (int g = pos; g > 0; g--) g_gwo_mru[g] = g_gwo_mru[g - 1];
+                        g_gwo_mru[0].a = r[i].addr; g_gwo_mru[0].n = bi->range;
+                    }
+                }
+                if (g_buf_diag && ok) {
+                    if (storage) sb_peek_note(sh->key, st, &r[i]);
+                    else ub_peek_note(sh->key, st, &r[i]);
+                    sb_watch_use(sh->key, st, &r[i], storage, bi);
+                    {   // (Pocket Dock diagnostic DM_VK_PEEK_FIND=<texture ID>, live: which shader's uniform / storage buffer holds that ID as a handle's low 20 bits, at which offset)
+                        int fid = VKA_ENV("DM_VK_PEEK_FIND", 0); static _Atomic int nfl;
+                        {   // (Pocket Dock diagnostic DM_VK_PEEK_WORD=<hex word>, live: the same search for a whole 32-bit word, e.g. a pointer's low half)
+                            char pw[24]; static _Atomic int nwl;
+                            if (VKA_ENV("DM_VK_PEEK_WORD_ON", 0) && vka_env_str("DM_VK_PEEK_WORD", pw, sizeof pw) && pw[0] && atomic_load(&nwl) < VKA_ENV("DM_VK_PEEK_FIND_LINES", 300)) {
+                                uint32_t want = (uint32_t)strtoul(pw, NULL, 16), wb[1024]; uint64_t n = bi->range && bi->range < sizeof wb ? bi->range : sizeof wb;
+                                if (want && cpu_read(r[i].addr, wb, (size_t)(n & ~3ull))) for (uint64_t q = 0; q < n / 4; q++) if (wb[q] == want) {
+                                    if (atomic_fetch_add(&nwl, 1) < VKA_ENV("DM_VK_PEEK_FIND_LINES", 300))
+                                        VLOG("peek word %08x: frame %llu shader %016llx stage %d binding %u %s flags %#x addr %#llx byte %llu (next word %08x)", want, (unsigned long long)vka_frame(), (unsigned long long)sh->key, st,
+                                             r[i].binding, storage ? "storage" : "uniform", r[i].flags, (unsigned long long)r[i].addr, (unsigned long long)(q * 4), q + 1 < n / 4 ? wb[q + 1] : 0);
+                                    break; } }
+                        }
+                        if (fid > 0 && atomic_load(&nfl) < VKA_ENV("DM_VK_PEEK_FIND_LINES", 300)) {
+                            uint32_t wb[1024]; uint64_t n = bi->range && bi->range < sizeof wb ? bi->range : sizeof wb;
+                            if (cpu_read(r[i].addr, wb, (size_t)(n & ~3ull))) for (uint64_t q = 0; q < n / 4; q++) if ((wb[q] & 0xfffff) == (uint32_t)fid && (wb[q] >> 20) < 4096) {
+                                if (atomic_fetch_add(&nfl, 1) < VKA_ENV("DM_VK_PEEK_FIND_LINES", 300))
+                                    VLOG("peek find %d: frame %llu shader %016llx stage %d binding %u %s flags %#x addr %#llx byte %llu (word %08x)", fid, (unsigned long long)vka_frame(), (unsigned long long)sh->key, st,
+                                         r[i].binding, storage ? "storage" : "uniform", r[i].flags, (unsigned long long)r[i].addr, (unsigned long long)(q * 4), wb[q]);
                                 break; } }
                     }
-                    if (ok && fid > 0 && atomic_load(&nfl) < VKA_ENV("DM_VK_PEEK_FIND_LINES", 300)) {
-                        uint32_t wb[1024]; uint64_t n = bi->range && bi->range < sizeof wb ? bi->range : sizeof wb;
-                        if (cpu_read(r[i].addr, wb, (size_t)(n & ~3ull))) for (uint64_t q = 0; q < n / 4; q++) if ((wb[q] & 0xfffff) == (uint32_t)fid && (wb[q] >> 20) < 4096) {
-                            if (atomic_fetch_add(&nfl, 1) < VKA_ENV("DM_VK_PEEK_FIND_LINES", 300))
-                                VLOG("peek find %d: frame %llu shader %016llx stage %d binding %u %s flags %#x addr %#llx byte %llu (word %08x)", fid, (unsigned long long)vka_frame(), (unsigned long long)sh->key, st,
-                                     r[i].binding, storage ? "storage" : "uniform", r[i].flags, (unsigned long long)r[i].addr, (unsigned long long)(q * 4), wb[q]);
-                            break; } }
+                    { uint64_t fa = addr_find(); static _Atomic int nf; if (fa) {   // (Pocket Dock diagnostic, live: who binds this guest address)
+                        if (fa >= r[i].addr && fa < r[i].addr + (bi->range ? bi->range : 1) && atomic_fetch_add(&nf, 1) < 200)
+                            VLOG("addr find: frame %llu shader %016llx stage %d binding %u %s%s addr %#llx+%#llx", (unsigned long long)vka_frame(), (unsigned long long)sh->key, st, r[i].binding,
+                                 storage ? "storage" : "uniform", (r[i].flags & DMSH_VK_BF_RW) ? " rw" : "", (unsigned long long)r[i].addr, (unsigned long long)bi->range); } }
                 }
-                { uint64_t fa = addr_find(); static _Atomic int nf; if (fa) {   // (Pocket Dock diagnostic, live: who binds this guest address)
-                    if (fa && fa >= r[i].addr && fa < r[i].addr + (bi->range ? bi->range : 1) && atomic_fetch_add(&nf, 1) < 200)
-                        VLOG("addr find: frame %llu shader %016llx stage %d binding %u %s%s addr %#llx+%#llx", (unsigned long long)vka_frame(), (unsigned long long)sh->key, st, r[i].binding,
-                             storage ? "storage" : "uniform", (r[i].flags & DMSH_VK_BF_RW) ? " rw" : "", (unsigned long long)r[i].addr, (unsigned long long)bi->range); } }
                 break;
             case VKA_R_C1: if (sh->c1_len) *bi = (VkDescriptorBufferInfo){sh->c1.buf, sh->c1.off, (sh->c1_len + 15) & ~(VkDeviceSize)15}; else ok = 0; break;
             case VKA_R_SUPPORT:

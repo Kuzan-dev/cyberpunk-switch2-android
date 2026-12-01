@@ -3083,6 +3083,16 @@ NVN_NOPROTO(nvnDlssNetworkBuilderGetStorageSize, size_t, const dlss_builder_t *b
 // The argument order is NGX's NGX_DLSS_GET_OPTIMAL_SETTINGS: optimal, largest and smallest input, sharpness (the game stores them so at main+0x1913cfc). One input size per method: no dynamic range
 NVN_NOPROTO(nvnDlssNetworkBuilderGetOptimalSettings, NVNboolean, const dlss_builder_t *b, int *ow, int *oh, int *maxw, int *maxh, int *minw, int *minh, float *sharp) {
     int f = dlss_factor(b->method), w = dlss_ceil_div(b->w, f), h = dlss_ceil_div(b->h, f);
+    const char *se = getenv("DM_NVN_DLSS_SCALE");
+#ifndef DM_GAME_CP77_GI_FIX
+#define DM_GAME_CP77_GI_FIX 0
+#endif
+    int pct = se ? atoi(se) : (DM_GAME_CP77_GI_FIX ? 42 : 0);
+    if (pct >= 25 && pct <= 100 && b->w > 0 && b->h > 0) {
+        w = ((b->w * pct / 100) + 15) & ~15;
+        h = ((b->h * pct / 100) + 15) & ~15;
+        if (w < 256) w = 256; if (h < 144) h = 144;
+    }
     if (ow) *ow = w;
     if (oh) *oh = h;
     if (maxw) *maxw = w;

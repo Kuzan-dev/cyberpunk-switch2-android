@@ -1899,7 +1899,10 @@ uint32_t *vka_spv_cp77_gi_fix(uint64_t key, const uint32_t *w, size_t nw, size_t
         // soft-compress indirect specular (16240/16249/16252) with Reinhard c/(1 + c*0.8333) (max 1.2) so night puddles stay crisp, dawn/day puddles stay glossy, and chrome/puddles never blow out
         const char *fe = getenv("DM_VK_CP77_FAST_7C32");
         int fast_7c32 = !fe || atoi(fe) != 0;   // default ON (cuts 7c32 from ~12 ms to 1.6 ms; set DM_VK_CP77_FAST_7C32=0 to disable)
-        uint32_t crh = nb++, c100 = nb++;
+        const char *fl_e = getenv("DM_VK_CP77_GI_FLOOR");
+        float gi_floor_f = fl_e ? (float)atof(fl_e) : 0.6f;
+        uint32_t gi_floor_bits; memcpy(&gi_floor_bits, &gi_floor_f, 4);
+        uint32_t crh = nb++, c100 = nb++, cfl = nb++;
         if (!put_n(&o, w, 5)) goto fail_gi;
         for (size_t i = 5; i < nw;) {
             uint32_t oc = w[i] & 0xffff, len = w[i] >> 16; if (!len || i + len > nw) goto fail_gi;
@@ -1908,6 +1911,7 @@ uint32_t *vka_spv_cp77_gi_fix(uint64_t key, const uint32_t *w, size_t nw, size_t
                 if (!put_n(&o, in, len)) goto fail_gi;
                 uint32_t xk[] = {4u << 16 | oConst, 4, crh, 0x3f555555u}; if (!put_n(&o, xk, 4)) goto fail_gi;
                 uint32_t xm[] = {4u << 16 | oConst, 4, c100, 0x42c80000u}; if (!put_n(&o, xm, 4)) goto fail_gi;
+                uint32_t xf[] = {4u << 16 | oConst, 4, cfl, gi_floor_bits}; if (!put_n(&o, xf, 4)) goto fail_gi;
             } else if (fast_7c32 && oc == 168 && len == 4 && in[2] == 10829 && in[3] == 10822) {
                 // Force %10829 = OpLogicalAnd(%10822, !%10822) = false to skip the 1,540-line local probe loop %10831
                 uint32_t raw = nb++;
@@ -1916,13 +1920,16 @@ uint32_t *vka_spv_cp77_gi_fix(uint64_t key, const uint32_t *w, size_t nw, size_t
                 if (!put_n(&o, x1, 4) || !put_n(&o, x2, 5)) goto fail_gi;
                 (*nfix)++;
             } else if (oc == oFMul && len == 5 && (in[2] == 15566 || in[2] == 15569 || in[2] == 15572)) {
+                // Prevent fast-pan disocclusion darkening: floor 9ee33 diffuse GI at orig * gi_floor (NMax = 80) before blending
                 uint32_t gi = in[2] == 15566 ? 8625 : in[2] == 15569 ? 8627 : 8629;
-                uint32_t orig = nb++, neg = nb++, dif = nb++;
+                uint32_t orig = nb++, flv = nb++, gis = nb++, neg = nb++, dif = nb++;
                 uint32_t x1[] = {in[0], in[1], orig, in[3], in[4]};
+                uint32_t x1b[] = {5u << 16 | oFMul, 4, flv, orig, cfl};
+                uint32_t x1c[] = {7u << 16 | oExt, 4, gis, 7473, 80, gi, flv};
                 uint32_t x2[] = {4u << 16 | oFNeg, 4, neg, orig};
-                uint32_t x3[] = {5u << 16 | oFAdd, 4, dif, gi, neg};
+                uint32_t x3[] = {5u << 16 | oFAdd, 4, dif, gis, neg};
                 uint32_t x4[] = {8u << 16 | oExt, 4, in[2], 7473, 50, 9079, dif, orig};
-                if (!put_n(&o, x1, 5) || !put_n(&o, x2, 4) || !put_n(&o, x3, 5) || !put_n(&o, x4, 8)) goto fail_gi;
+                if (!put_n(&o, x1, 5) || !put_n(&o, x1b, 5) || !put_n(&o, x1c, 7) || !put_n(&o, x2, 4) || !put_n(&o, x3, 5) || !put_n(&o, x4, 8)) goto fail_gi;
                 (*nfix)++;
             } else if (oc == oFMul && len == 5 && (in[2] == 16240 || in[2] == 16249 || in[2] == 16252)) {
                 uint32_t raw = nb++, cl = nb++, den = nb++;
