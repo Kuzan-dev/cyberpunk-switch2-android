@@ -1,121 +1,50 @@
-<p align="center"><img src="android/images/logo.svg" alt="Banana Native logo" width="128"></p>
+# Cyberpunk 2077 (Switch 2) on Android: work in progress
 
-# Banana Native
-
-Banana Native runs Switch 2 games from your own dumps on Android phones. Like Wine, it emulates no hardware: the
-game's own ARM64 code runs on the phone's CPU, Banana Native supplies the system services it calls and translates its
-graphics to Vulkan. It is an Android port of [nxnative](https://github.com/seedds/nxnative) by seedds.
+An experiment to run the **Switch 2 release of Cyberpunk 2077: Ultimate Edition** (title `0400DDB020648000`, version 393216)
+natively on Android phones with Adreno GPUs. It is shared unfinished so that others can continue it.
 
 > [!NOTE]
-> Unofficial and experimental. Not affiliated with Nintendo, nxnative or Eden. The project contains no Nintendo code,
-> firmware or keys and decrypts nothing: it reads only a dump of a game you own, made from your own console. Most of the
-> code was written with an AI coding assistant (Claude) and tested by hand. [More](docs/players/about.md).
+> Unofficial and experimental. Not affiliated with CD PROJEKT RED, Nintendo, or the projects this code comes from.
+> No game files, firmware or keys are included, and none will be: you need a dump of a game you own, made from your own console.
 
-## Games
+## Where the code comes from
 
-| Game | Version | Status | Notes |
-|---|---|---|---|
-| Donkey Kong Bananza (`040074A01BF12000`) | update 458752 | Supported | 30 fps |
-| Fire Emblem Fortune's Weave (`04007EF01F8AE000`) | update 131072 | Supported | 30 fps; native 4:3 option; on Adreno 740 pick Turnip |
-| Mario Kart World (`0400C3F00006E000`) | 1.8.0 | Supported | a phone cooler is recommended |
-| Pokémon Pokopia (`0400A3A01EE4C000`) | update 655360 (Ver. 2.0.1) | Supported | about 60 fps |
-| The Legend of Zelda: Ocarina of Time (`0400486024DEC000`) | 2.0 | Experimental | plays on the system driver and Turnip, full foliage; about 30 fps in Kokiri Forest, 50 indoors |
-| Star Fox (`0400E88025B1A000`) | update 131072 | Supported | played from start to finish by a player, who reported no problems; frame rate and memory not measured |
-| Mario Tennis Fever (`0400D4201C6EA000`) | update 327680 (1.1.1) | Experimental | plays at 60 fps on Turnip on the tested phone; Qualcomm's own driver stalls and shows dark patches on the player intros; a long first Prepare (35,045 shaders) |
-| Super Mario Bros. Wonder - Nintendo Switch 2 Edition (`040015100B514001`) | update 327680 (1.2.1), program 1 | Experimental | reached a first course at 30 fps on Turnip on one phone; the system driver is not tested; needs a dump with the edition's own program |
-| Splatoon Raiders (`0400380020056000`) | update 65536 | Experimental | boots and runs, but not playable yet (very low frame rate) |
+This repository is a fork of **Banana Native** (an Android port of [nxnative](https://github.com/seedds/nxnative) by seedds),
+under its MIT license (`LICENSE`, kept as it is with its copyright notices). Everything in it except the Cyberpunk work below
+is theirs; see `docs/` for how the runtime works. Third-party code (Ryujinx's shader translator in `dm/third_party/ryujinx`, and others)
+keeps its own license.
 
-The app tells you if your dump is another version. Splatoon Raiders is not playable yet: it boots and runs at a very low
-frame rate, and ships so that people can test it and help. Ocarina of Time: only version 2.0 is
-tested; the first starts are slow (minutes of loading, then low fps and black frames) until the GPU driver's pipeline cache fills.
-Games with a recommendation for your phone show it at the top of their ⋯ page: one tap applies it. Game language follows the
-phone (Polish and Thai too, where the game has them) or can be set per game. [Experimental games](docs/guides/experimental-games.md) has their known problems and how to help.
+## State
 
-## What you need
+Tested on one phone, a OnePlus 15 (Adreno 840):
 
-- An Android 13+ phone with a Snapdragon (Adreno) GPU and at least 12 GB of RAM, 16 GB for Mario Kart World
-  (`0400C3F00006E000`). Tested on a Snapdragon 8 Elite Gen 5 with 16 GB, with the phone's own Qualcomm (system) driver
-  and Turnip.
-- Your own dump of the game, as a folder (or a `.nup` file of one): `base/`, and `updates/<version>/` and `dlc/` if you
-  have them, each with `exefs/` and `romfs/`. XCI and encrypted (retail) NSP files don't work; a plain NSP that NSP Box wrote is read where it is, as a `.nup` is.
-- Recommended: a Windows PC or a Mac, and a phone cooler.
+- it boots, reaches the title screen, the menus and the world; the game can be played;
+- Mesa Turnip is the recommended driver (the profile's `recommend` row); Qualcomm's driver still hangs with image buffers;
+- the frame rate is low (around 10-16 fps with Turnip in November 2026, before the later CPU and GPU work in the `cp77:` commits);
+- open problems: lighting too weak in some scenes (haze at midday), occasional broken geometry.
 
-## Setup
+## What was changed
 
-Each game is prepared once into a **pack** (its code rewritten for Android, its shaders translated for Vulkan). A
-computer does this much faster than the phone.
+The commits on top of upstream `af1ed596` (`git log af1ed596..`):
 
-First install the APK from [Releases](https://github.com/moceure/BananaNative/releases) (or the mirror on [git.eden-emu.dev](https://git.eden-emu.dev/moceure/BananaNative/releases)) and allow **All files access**.
+- `6e6d9ae2`, the base work: the game profile (`dm/games/0400DDB020648000/`), the green screen fix (push banks c[24..31] in
+  `dm/gfx/vk_android/vka_bind.c`), per-ID tables for storage images (set 3) and image buffers (set 4, with an R32_SFLOAT twin),
+  a translator fix for the gather bias (`TexturePass.cs`), the guest thread TLS pointer at TLR+0x1f0 (`dm/host/thread.c`),
+  debug commands (`poke`, `vpeek`);
+- the `cp77:` commits: global illumination fixes, BRDF LUT, froxel fix, CPU and GPU optimizations, barrier dedup, FSR 3.1 as
+  the DLSS stand-in, native DLSS scale, LOD bias and anisotropy caps, and `scripts/cp77_bench.py` (an automated benchmark over adb).
 
-**PC (Windows) or Mac** ([guide](docs/guides/pc-mac-packing.md)). Mac: tested. Windows: new and not yet tested on a
-real PC — please report how it goes.
+The commit messages and `docs/env_switches.tsv` describe the switches (`DM_VK_*`, `DM_NVN_*`) added along the way.
 
-1. Download this repository and double-click `scripts\bananative.bat` (Windows) or `scripts/bananative.command`
-   (Mac). The first time, it installs its tools (about 400 MB) into a folder you pick.
-2. Pick the game (its folder or `.nup` file) and click **Prepare**.
-3. Copy the game folder to the phone, and the pack next to it: `<title ID>-work/android-pack`.
-4. In the app, tap **Add game** and pick the game folder. It finds the pack. (Or use **Import pack…** with the pack
-   folder.)
+## Building
 
-**Phone only** ([guide](docs/guides/getting-started.md)): copy the game folder to the phone, tap **Add game**, then
-**Prepare**. It runs in the background and can be paused; keep the phone on the charger. The first Prepare takes
-about 20–45 minutes (mostly translating shaders). Prepare is incremental: later runs reuse existing shaders and
-only rewrite code when its key changes (a few minutes). A computer is recommended for Mario Kart World (`0400C3F00006E000`).
+As in upstream (`android/`, `dm/games/README.md`), with the game key `0400DDB020648000`:
 
-## Problems
+    cd android/app
+    ./gradlew -PnxApp=cp77 -PnxGames=0400DDB020648000 assembleDebug
 
-- Settings › **Readiness check** says what your phone is missing and fixes most items.
-- A game's ⋯ button › **Share log** shares its log.
-- Open an [issue](https://github.com/moceure/BananaNative/issues/new/choose) with the form; questions go to
-  [Discussions](https://github.com/moceure/BananaNative/discussions). More: [Troubleshooting](docs/guides/troubleshooting.md).
+Gradle 8.14 does not run on Java 25: use a JDK 17 or 21 (`JAVA_HOME`).
 
-> [!IMPORTANT]
-> The official places for Banana Native are this GitHub repository and its mirror on
-> [git.eden-emu.dev](https://git.eden-emu.dev/moceure/BananaNative): download the APK only from their releases. Nobody
-> from the project will ask you for money, keys or game files.
+## License
 
-## Guides
-
-[Getting started](docs/guides/getting-started.md) ·
-[PC or Mac](docs/guides/pc-mac-packing.md) ·
-[Storage access](docs/guides/storage-access.md) ·
-[Saves](docs/guides/saves.md) ·
-[Packs and app updates](docs/guides/packs-and-updates.md) ·
-[GPU drivers](docs/guides/gpu-drivers.md) ·
-[Troubleshooting](docs/guides/troubleshooting.md) ·
-[Experimental games](docs/guides/experimental-games.md)
-
-## More
-
-[Features](docs/players/features.md) ·
-[Performance](docs/players/performance.md) ·
-[How it works](docs/players/how-it-works.md) ·
-[About the project](docs/players/about.md) ·
-[Videos and device reports](docs/players/videos.md) ·
-[History](docs/players/history.md)
-
-## Contributing
-
-Each game's note says what is known and what is open ([games table](dm/games/README.md#games)); working on the code:
-[docs/agents](docs/agents/README.md), [android/README.md](android/README.md). The experimental games need the
-most help: see the issues marked
-[help wanted](https://github.com/moceure/BananaNative/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22).
-
-## Licence and credits
-
-The Android app is **GPL-3.0-or-later** as a whole ([android/NOTICE.md](android/NOTICE.md)), because it includes frame
-generation ported from [Eden](https://git.eden-emu.dev/eden-emu/eden) / [lsfg-vk](https://github.com/PancakeTAS/lsfg-vk)
-and task and mesh shader lowering from [switch2mac](https://github.com/azmasm/switch2mac) /
-[Eglantine](https://github.com/djihads80/eglantine). Each release is built from its tagged commit. nxnative's own files
-keep their MIT licence ([LICENSE](LICENSE)); third-party code keeps its own ([dm/third_party](dm/third_party/README.md)),
-and the shader translator built from it is GPL-3.0-or-later ([dm/third_party/ryujinx](dm/third_party/ryujinx/README.md)).
-A few shader translator fixes are adapted from [nx2android](https://github.com/shirai91/nx2android) (MIT), credited in
-[android/NOTICE.md](android/NOTICE.md).
-
-Built on **[nxnative](https://github.com/seedds/nxnative)** by seedds (MIT) and everything it credits in its
-[acknowledgements](docs/nxnative.md#acknowledgements), among them [d2r-mobile](https://github.com/jhaizhou-ops/d2r-mobile)
-and [Ryujinx](https://github.com/Ryujinx/Ryujinx)'s shader translator. Mario Kart World (`0400C3F00006E000`) findings
-from [kartnative](https://github.com/pahorema/kartnative) (pahorema) and switch2mac (azmasm). Thanks to all of them and
-to everyone who reported issues or sent pull requests.
-
-Only use games you own. Don't ask for games, keys or dumps.
+MIT, as upstream: see `LICENSE`.
