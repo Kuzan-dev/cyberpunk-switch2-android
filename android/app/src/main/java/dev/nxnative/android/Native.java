@@ -88,7 +88,6 @@ final class Native {
     static native void audioInterrupt(boolean on);
 
     static native void audioRouteChanged();
-    static native void audioSetDevice(int deviceId);
 
     /** The overlay's frame rate (nxhost_fps): out[0] game frames a second, out[1] images presented a second, out[2] the game's frame time in ms, out[3] frame generation
      *  (0 off, 1 generating, 2 on and not generating, -1 unavailable), out[4] images per game frame, out[5] GPU ms a game frame (-1: none). False when stale (no present for 2.5 s) or not in this host. */
