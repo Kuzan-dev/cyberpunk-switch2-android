@@ -181,7 +181,7 @@ def main():
     ap.add_argument("--no-relaunch", action="store_true", help="Benchmark currently running game")
     ap.add_argument("--no-drive", action="store_true", help="Skip driving sequence")
     ap.add_argument("--tag", default="run", help="Label for output artifacts")
-    ap.add_argument("--outdir", default="/home/cristian/.gemini/antigravity-cli/brain/3ccd56b0-7708-49e2-9bda-b749f25e085a/scratch/bench")
+    ap.add_argument("--outdir", default="bench")
     args = ap.parse_args()
 
     serial = detect_serial(args.serial)
